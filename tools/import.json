@@ -1,0 +1,22 @@
+{
+  "_comment": "Per-synth short name (shown on the Move) and tier: full = every sampled note and layer, lite = every 3rd note, at most 2 velocity layers. Order here = order on the Move. Add \"skip\": true to leave a synth out.",
+  "synths": {
+    "OB From Mars":            {"name": "OB",      "tier": "full"},
+    "mini_from_mars":          {"name": "Mini",    "tier": "full"},
+    "micro_from_mars":         {"name": "Micro",   "tier": "full"},
+    "101_from_mars":           {"name": "101",     "tier": "full"},
+    "SH5 From Mars":           {"name": "SH5",     "tier": "full"},
+    "2600_from_mars":          {"name": "2600",    "tier": "full"},
+    "ms10_from_mars":          {"name": "MS10",    "tier": "full"},
+    "wasp_from_mars":          {"name": "Wasp",    "tier": "full"},
+    "DX100 From Mars":         {"name": "DX100",   "tier": "full"},
+    "Sid From Mars":           {"name": "SID",     "tier": "full"},
+    "SK1 From Mars":           {"name": "SK1",     "tier": "full"},
+    "vp330_from_mars":         {"name": "VP330",   "tier": "full"},
+    "voyetra_from_mars":       {"name": "Voyetra", "tier": "full"},
+    "sys100m_from_mars":       {"name": "SYS100M", "tier": "full"},
+    "soviet_synths_from_mars": {"name": "Soviet",  "tier": "full"},
+    "arp_omni_from_mars":      {"name": "Omni",    "tier": "full"},
+    "acid_from_mars":          {"name": "Acid",    "tier": "full"}
+  }
+}

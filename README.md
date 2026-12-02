@@ -24,6 +24,16 @@ writes one folder that you copy to the Move:
   library/<Synth>/<Category> - <Patch>/patch.sfz + WAVs
 ```
 
+```bash
+pip install numpy
+python tools/sfm_import.py --src "<library root>" --out <out> --dry-run   # sizes per tier
+python tools/sfm_import.py --src "<library root>" --out <out>             # convert (resumable)
+bash scripts/push_library.sh <out> [Synth ...]                             # copy to the Move
+```
+
+Per-synth display names and tiers (`full` = every sampled note, `lite` = every 3rd note and at
+most 2 velocity layers, about a third of the size) are set in [tools/import.json](tools/import.json).
+
 It was designed around the Samples From Mars synth libraries, but works with any library
 that ships Ableton Sampler presets. **No samples are included**: you supply your own
 libraries, under their own licenses.

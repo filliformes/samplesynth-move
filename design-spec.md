@@ -21,7 +21,7 @@ Background, library facts and prior art: [docs/library-analysis.md](docs/library
 | # | Decision | Choice |
 |---|---|---|
 | D1 | Storage tier | **Per synth**: the importer writes Full or Lite for each synth |
-| D2 | Patch defaults | **Preset's own settings** (from the `.adg`), with a Settings toggle for Neutral |
+| D2 | Patch defaults | **Preset's own settings** (from the `.adg`), with a Settings toggle for Neutral. Note: every Samples From Mars Simpler is neutral (§3.1), so this only matters for other libraries. |
 | D3 | Pages | **Patch (root) + Sound + Arp + Settings**. Sound has 8 knobs: **A, D, S, R, Mode, Cutoff, Reso, Volume**. **No Drive.** |
 | D4 | Engine | In-house C sampler, reusing Mello's WAV loader and async-load pattern. No sfizz/xsynth, no LGPL. |
 
@@ -41,34 +41,39 @@ DESKTOP (once per library)                       MOVE
 
 ## 3. Library pipeline: `tools/sfm_import.py`
 
-Plain Python 3 with only the standard library (`gzip`, `xml`, `wave`, `struct`, `json`), so it runs on Windows/macOS with no installs.
+Python 3 + **numpy** (needed for fast 24 → 16-bit conversion of ~40 000 files). Parallel (`--jobs`, default 8), incremental (a patch already converted with the same tier is skipped unless `--force`), and `--dry-run` prints the size of every synth in both tiers without writing anything.
 
-### 3.1 Input
-- `--src` the Synths From Mars root (or any folder of synths that ship Ableton `.adg` Sampler presets)
-- `--config import.json`: per-synth tier and short name, for example:
-  ```json
-  { "OB From Mars": {"name": "OB", "tier": "full"},
-    "SH5 From Mars": {"name": "SH5", "tier": "lite"} }
-  ```
-  A synth missing from the config is imported as `full` with an auto short name.
+```
+python tools/sfm_import.py --src "<SFM root>" --out <out> [--synth OB ...] [--tier full|lite] [--dry-run] [--force]
+python tools/sfm_import.py --out <out> --reindex
+```
+
+### 3.1 What the `.adg` presets really contain (verified on all 607, 2026-12-02)
+- Each preset is an **Instrument Rack** holding **one `OriginalSimpler`** in classic multisample mode (573 presets), plus rack audio effects: Reverb (363), Saturator (255), delays (~650 across 4 types), Overdrive, Phaser, Chorus, EQ, compressor.
+- **The Simpler settings are identical in every preset**: filter off, A 0.1 ms / D 600 ms / S 100 % / R 50 ms, volume −12 dB, glide off. The sound designer's character lives in the **rack effects and macros**, which SampleSynth does not reproduce (use Move/Schwung FX slots).
+  → **D2 in practice**: "Preset defaults" = a neutral envelope with an open filter. The `Defaults` toggle stays (it matters for other libraries) but makes no audible difference on Samples From Mars.
+- **Real sustain loops**: 38 500 zones have hand-set loop points (`SustainLoop` mode 1), 20 000 have none. Release mode 3 = "play to the end after note-off" (SFZ `loop_sustain`), 0 = keep looping through the release (`loop_continuous`).
+- 34 presets hold several Simplers (drum kits, TB-303 loop sets, 3 layered Micro combos, 2 whole-library dumps): **skipped in v0.1**.
+- File names: every zone resolves with a **case-insensitive** name match. SH5 has 109 names that exist in two folders; the preset's relative path breaks the tie. 28 364 macOS `._*` AppleDouble files (including fake `.adg`/`.wav`) are ignored.
 
 ### 3.2 Per preset
-1. gunzip and parse the `.adg` XML. Take the first `MultiSampler` device.
-2. For each `MultiSamplePart`: key range, velocity range, root key, detune, volume, pan, sample start/end, sustain loop (start, end, mode, crossfade), release-loop mode, WAV file name.
-3. Patch defaults: amp envelope A/D/S/R, filter on/type/frequency/resonance, global volume, glide, pitch-bend range. Values are read from `<Manual Value>` after the automation block.
-4. **Resolve WAVs**: exact file name in the synth's tree first. Otherwise fuzzy match in the same patch folder by MIDI number prefix, note name (`C#3`, `A#-1`) and `_000N` velocity suffix. SH5 (654 zones) and Voyetra (254) need this path. Unresolved zones are logged and dropped.
-5. **Skip**: whole-library meta presets (zone count > 400 or name equal to the synth name), and presets with fewer than 12 zones (loops, drum kits, one-shots). They go under an optional `One Shots` patch per synth in a later version.
-6. **Convert**: 24-bit → 16-bit with TPDF dither. Mono stays mono, stereo stays stereo. Trim trailing silence (−72 dBFS) **only after** the loop end, keeping a 20 ms fade.
-7. **Lite tier**: keep every 3rd root note (the nearest sampled note covers ±1 semitone) and at most 2 velocity layers (lowest and highest). Rewrite key ranges to fill the gaps.
-8. Write `library/<Synth>/<Category> - <Patch>/`:
-   - `patch.sfz`: `<control> default_path=`, `<global>` with the defaults as SFZ opcodes (`ampeg_*`, `fil_type`, `cutoff`, `resonance`, `volume`), then one `<region>` per zone (`sample lokey hikey lovel hivel pitch_keycenter tune volume pan offset end loop_mode loop_start loop_end`). This subset is all SampleSynth parses, and the file also loads in Multisampler.
-   - `NNN_V.wav`: root note (3 digits) and velocity layer.
+1. gunzip + parse the `.adg`; exactly one sampler device or skip (reason logged).
+2. Per `MultiSamplePart`: key range, velocity range, root key, detune (cents), gain (linear), pan, sample start/end, sustain loop (mode, start, end, crossfade), release-loop mode, file.
+3. Envelope, velocity→amp, voices, bend range, glide from the Simpler (`<Manual Value>`).
+4. Skip presets with fewer than 12 zones (one-shots, loops) or more than 400 (meta presets).
+5. **Convert** each distinct sample: crop to sample start/end; for `loop_continuous` zones crop at the loop end (nothing after it is ever heard); otherwise trim trailing silence below −72 dBFS (never before the loop end) with a 20 ms fade. 24 → 16-bit with TPDF dither (seeded, reproducible). Mono stays mono, stereo stays stereo.
+6. **Lite tier**: keep every 3rd sampled root (plus the top one) and at most 2 velocity layers (softest, loudest); key and velocity ranges are stretched to cover the gaps.
+6b. **Gap fill (both tiers)**: every velocity layer is stretched to cover the patch's full key span with no holes (some source presets leave a key unmapped in one layer).
+7. Write `library/<Synth>/<Category> - <Patch>/`:
+   - `patch.sfz`: `<control> default_path=./`, `<global>` (`ampeg_*`, `amp_veltrack`, `bend_up/down`), `<group>`, then one `<region>` per zone with `sample lokey hikey lovel hivel pitch_keycenter [tune] [volume] [pan] loop_mode [loop_start loop_end loop_crossfade]`. Loop points are relative to the cropped file. This is the whole subset the DSP parses, and the file also loads in Multisampler.
+   - `patch.json`: name, category, source preset, tier, zone/layer/file counts, frames, bytes, `rms_db`, `gain_db` (level-match trim towards −18 dBFS RMS, clamped ±12 dB), mono flag.
+   - `NNN_V.wav`: root note (3 digits) and velocity layer number.
 
 ### 3.3 Index
-`index.json` lists synths in config order, each with patches: `{dir, name, category, zones, layers, frames, bytes, tier}`. The plugin reads only this at startup and on synth change.
+`index.json` is rebuilt from every `patch.json` under `library/` after each run (synths in `tools/import.json` order): `{synths:[{name, dir, bytes, patches:[{dir, name, category, zones, layers, bytes, tier, gain_db, mono}]}]}`. The plugin reads only this at startup and on Rescan. **The DSP must skip synths whose folder is missing on the Move**, because a partial push (only some synths) still sends the full index.
 
 ### 3.4 Deploy
-`scripts/push_library.sh <out_dir>` rsyncs to `ableton@move.local:/data/UserData/schwung/samplesynth/`. It checks `df` first and refuses if free space would drop under 2 GB.
+`scripts/push_library.sh <out> [Synth ...]` sends only new or changed patch folders (compared by `patch.json` md5) as a tar stream over ssh (no rsync on Windows), after checking `df` and refusing to leave under 2 GB free. `index.json` is written last via a temp file + rename.
 
 ## 4. Engine (`src/dsp/samplesynth.c`)
 

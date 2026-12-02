@@ -10,7 +10,7 @@ Simplex multisample synth for Ableton Move, a Schwung **sound_generator**. You p
 ## Pipeline status
 - [x] Stage 1: Design (2026-12-02): decisions D1–D4 in the spec
 - [x] Stage 3: Scaffold (2026-12-02): full param surface, placeholder sine voice, builds for ARM64, self-test passes
-- [ ] Stage 4: Code: importer (`tools/sfm_import.py`) first, then the DSP
+- [~] Stage 4: Code. **Importer done** (2026-12-02): `tools/sfm_import.py` + `tools/verify_library.py` + `scripts/push_library.sh`, verified on OB/SH5 Full and SK1/DX100 Lite. Next: DSP patch loader, voices, filter, arp.
 - [ ] Stages 5–10: DSP review, build, device test, UI review, release, catalog
 
 ## Layout (target)
@@ -56,6 +56,16 @@ bash scripts/test.sh      # self-test + sync module.json (Docker, native gcc)
 bash scripts/build.sh     # ARM64 cross-compile → dist/samplesynth/dsp.so + tarball
 bash scripts/install.sh   # deploy module to move.local (md5-verified)
 ```
+
+## Library facts that drive the code (verified 2026-12-02)
+- SFM presets are racks with ONE Simpler; the Simpler is neutral in all 607 (filter off, A 0.1 ms D 600 ms S 100 % R 50 ms). Character = rack FX, not imported.
+- 38 500 zones have real sustain loops; release mode 3 → `loop_sustain`, else `loop_continuous`. Crossfade is in samples.
+- `._*` AppleDouble files everywhere (28 k): always skip. File names resolve case-insensitively; SH5 dupes resolve by relative path.
+- `index.json` can list synths that were not pushed: the DSP must skip synths whose folder is missing.
+- Ableton SustainLoop End is **inclusive** (measured: seam smoothest at End). The importer writes SFZ `loop_end` inclusive = End.
+- ~36 loops (4 OB patches) are not periodic: the engine should apply a short default crossfade (~5 ms) when `loop_crossfade` is absent.
+- Importer bumps `IMPORTER_VERSION` on any output change, so incremental runs re-convert stale patches.
+- Full library: 588 patches, ~21.9 GB Full / ~7.2 GB Lite (`--dry-run` gives per-synth numbers).
 
 ## Reuse
 - `mello-move/src/dsp/wav_bank.{c,h}`: 16-bit WAV loader and async bank loader (`bank_loader_thread`, `check_and_swap_pending`)
