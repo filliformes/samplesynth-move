@@ -17,6 +17,8 @@
     "sys100m_from_mars":       {"name": "SYS100M", "tier": "full"},
     "soviet_synths_from_mars": {"name": "Soviet",  "tier": "full"},
     "arp_omni_from_mars":      {"name": "Omni",    "tier": "full"},
-    "acid_from_mars":          {"name": "Acid",    "tier": "full"}
+    "acid_from_mars":          {"name": "Acid",    "tier": "full"},
+    "junos_from_mars":         {"name": "Junos",   "tier": "full"},
+    "polaris_from_mars":       {"name": "Polaris", "tier": "full"}
   }
 }

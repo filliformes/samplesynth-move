@@ -282,6 +282,7 @@ typedef struct {
     int             has_pending;     /* atomic hint: pending or pending_lib set */
     patch_t        *pending;         /* under mu */
     int             pending_gen, pending_apply;
+    int             worker_gen;      /* atomic: last request the worker finished */
     lib_t          *pending_lib;     /* under mu */
     lib_t          *retired[N_RETIRED];      /* under mu */
     double          retired_t[N_RETIRED];    /* worker clock, 0 = not stamped yet */
@@ -560,6 +561,7 @@ static void *worker_main(void *arg) {
         if (gen != done_gen) {
             worker_load(s, gen);
             done_gen = gen;
+            __atomic_store_n(&s->worker_gen, gen, __ATOMIC_RELEASE);
         }
     }
     return NULL;
@@ -905,6 +907,13 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
     if (!s || !key || !buf || buf_len <= 0) return -1;
 
     if (strcmp(key, "name") == 0) return snprintf(buf, buf_len, "SampleSynth");
+
+    /* Read-only: "loading" until the latest patch request is playing (or failed). */
+    if (strcmp(key, "status") == 0) {
+        int busy = __atomic_load_n(&s->req_gen, __ATOMIC_ACQUIRE) != __atomic_load_n(&s->worker_gen, __ATOMIC_ACQUIRE)
+                || __atomic_load_n(&s->has_pending, __ATOMIC_ACQUIRE);
+        return snprintf(buf, buf_len, "%s", busy ? "loading" : "ready");
+    }
 
     if (strcmp(key, "ui_hierarchy") == 0) {
         int n = (int)strlen(UI_HIERARCHY);
