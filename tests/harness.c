@@ -152,8 +152,8 @@ static int active_voices(void *s) {
 static void test_params(void) {
     void *s = api->create_instance(".", "");
     assert(api->get_param(s, "cutoff:base", big, sizeof big) == -1);
-    api->set_param(s, "flt_mode", "Ladder");
-    api->get_param(s, "flt_mode", big, sizeof big); assert(!strcmp(big, "Ladder"));
+    api->set_param(s, "flt_mode", "Moog");
+    api->get_param(s, "flt_mode", big, sizeof big); assert(!strcmp(big, "Moog"));
     api->set_param(s, "arp_rate", "3");
     api->get_param(s, "arp_rate", big, sizeof big); assert(!strcmp(big, "1/2"));
     api->get_param(s, "attack", st0, sizeof st0);
@@ -371,9 +371,127 @@ static void test_no_library(void) {
     printf("no library OK\n");
 }
 
+/* ── Filter ──────────────────────────────────────────────────────────────── */
+
+static uint32_t rng = 12345;
+static float noise(void) { rng = rng * 1664525u + 1013904223u; return (float)(int32_t)rng * (1.0f / 2147483648.0f); }
+
+/* RMS gain (dB) of mode m on a sine, after a settling period. */
+static float sine_gain_db(int m, float fc, float reso, float hz, float amp) {
+    fstate_t st; fcoef_t c;
+    flt_reset(&st, 1);
+    flt_coefs(&FMODES[m], fc, reso, 0.5f, &c);
+    double si = 0, so = 0;
+    for (int i = 0; i < 44100; i++) {
+        float x = amp * sinf(6.2831853f * hz * i / 44100.0f);
+        float y = flt_tick(&FMODES[m], &st, &c, x);
+        if (i >= 22050) { si += x * x; so += y * y; }
+    }
+    return (float)(10.0 * log10((so + 1e-30) / (si + 1e-30)));
+}
+
+/* Worst |y| over a fast cutoff sweep with loud noise + sine, at reso r. */
+static float sweep_peak(int m, float r) {
+    fstate_t st; fcoef_t c;
+    flt_reset(&st, 1);
+    float peak = 0;
+    for (int i = 0; i < 88200; i++) {
+        if ((i & 127) == 0) {
+            float t = (float)i / 88200.0f;
+            float pos = 0.5f + 0.5f * sinf(6.2831853f * 3.0f * t);   /* 3 sweeps/s, full range */
+            flt_coefs(&FMODES[m], 20.0f * powf(1000.0f, pos), r, pos, &c);
+            flt_guard(&st);
+        }
+        float x = 0.7f * noise() + 0.9f * sinf(6.2831853f * 110.0f * i / 44100.0f);
+        float y = flt_tick(&FMODES[m], &st, &c, x);
+        if (!isfinite(y)) return 1e9f;
+        if (fabsf(y) > peak) peak = fabsf(y);
+    }
+    return peak;
+}
+
+static void test_filter(void) {
+    printf("%-10s %7s %7s %7s %8s %8s %8s\n", "mode", "pass dB", "stop dB", "pk r1", "pk r.5", "pk r0", "ns/smp");
+    int bad = 0;
+    for (int m = 0; m < N_FMODES; m++) {
+        const fmode_t *f = &FMODES[m];
+        /* Pass/stop band: LP fc 1 kHz (pass 100 Hz, stop 8 kHz); HP mirrored; BP at fc. */
+        float pass = 0, stop = 0;
+        switch (f->eng == FE_COMB || f->eng == FE_OFF || f->eng == FE_FORMANT ? -1 : f->out) {
+        case FO_LP:    pass = sine_gain_db(m, 1000, 0, 100, 0.25f); stop = sine_gain_db(m, 1000, 0, 8000, 0.25f); break;
+        case FO_HP:    pass = sine_gain_db(m, 1000, 0, 8000, 0.25f); stop = sine_gain_db(m, 1000, 0, 100, 0.25f); break;
+        case FO_BP:    pass = sine_gain_db(m, 1000, 0.5f, 1000, 0.25f); stop = sine_gain_db(m, 1000, 0.5f, 60, 0.25f); break;
+        case FO_NOTCH: pass = sine_gain_db(m, 1000, 0, 100, 0.25f); stop = sine_gain_db(m, 1000, 0, 1000, 0.25f); break;
+        case FO_PEAK:  pass = sine_gain_db(m, 1000, 0, 100, 0.25f); stop = pass; break;
+        default:       pass = sine_gain_db(m, 1000, 0, 220, 0.25f); stop = pass; break;
+        }
+        float p1 = sweep_peak(m, 1.0f), p5 = sweep_peak(m, 0.5f), p0 = sweep_peak(m, 0.0f);
+        /* Cost: one voice, one second. */
+        fstate_t st; fcoef_t c; flt_reset(&st, 1); flt_coefs(f, 2000, 0.6f, 0.5f, &c);
+        struct timespec t0, t1; volatile float sink = 0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < 44100; i++) sink += flt_tick(f, &st, &c, 0.3f * noise());
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ns = ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / 44100.0;
+        printf("%-10s %7.1f %7.1f %7.2f %8.2f %8.2f %8.1f\n", f->name, pass, stop, p1, p5, p0, ns);
+
+        int ok = p1 < 8.0f && p5 < 8.0f && p0 < 8.0f;            /* bounded at any setting */
+        if (f->eng != FE_COMB && f->eng != FE_OFF && f->eng != FE_FORMANT && f->out != FO_PEAK)
+            ok &= pass - stop > (f->poles == 1 ? 10.0f : 18.0f) || (f->out == FO_BP && pass - stop > 10.0f);
+        ok &= fabsf(pass) < 6.0f || f->out == FO_NOTCH;           /* passband roughly unity */
+        if (!ok) { printf("  ^ FAIL\n"); bad++; }
+    }
+    assert(!bad);
+
+    /* Engine: mode change mid-note crossfades without a jump. */
+    setenv("SAMPLESYNTH_ROOT", ROOT, 1);
+    void *s = api->create_instance(".", "");
+    inst_t *in = (inst_t *)s;
+    wait_patch(s, "Keys - Sine");
+    api->set_param(s, "patch", "Pad - Loop");
+    wait_patch(s, "Pad - Loop");
+    api->set_param(s, "cutoff", "0.6");
+    midi(s, 0x90, 60, 100);
+    render(s, 20, NULL, NULL);
+    int maxjump = 0, prev = 0;
+    for (int m = 1; m < N_FMODES; m++) {
+        api->set_param(s, "flt_mode", FMODES[m].name);
+        for (int b = 0; b < 8; b++) {
+            api->render_block(s, blk, 128);
+            for (int i = 0; i < 128; i++) {
+                int d = abs(blk[i * 2] - prev);
+                if (d > maxjump) maxjump = d;
+                prev = blk[i * 2];
+            }
+        }
+    }
+    printf("mode sweep under a held note: max step %d (sine slope ~410)\n", maxjump);
+    assert(maxjump < 1500);
+    assert(in->fmode_cur == N_FMODES - 1);
+    /* Closed LP12 is much quieter than open. */
+    int pl;
+    api->set_param(s, "flt_mode", "LP12");
+    api->set_param(s, "cutoff", "1");
+    render(s, 40, &pl, NULL);
+    int open = pl;
+    api->set_param(s, "cutoff", "0.05");
+    render(s, 60, NULL, NULL);                           /* let the ~10 ms glide settle */
+    render(s, 20, &pl, NULL);
+    printf("LP12 open peak %d, closed (35 Hz) peak %d\n", open, pl);
+    assert(pl < open / 10);
+    midi(s, 0x80, 60, 0);
+    api->destroy_instance(s);
+    printf("filter OK\n");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     api = move_plugin_init_v2(NULL);
+    if (argc > 1 && !strcmp(argv[1], "filter")) {
+        make_library();
+        test_filter();
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "dump")) {
         setenv("SAMPLESYNTH_ROOT", "/tmp/does-not-exist", 1);
         void *s = api->create_instance(".", "");
@@ -388,6 +506,7 @@ int main(int argc, char **argv) {
     test_params();
     test_no_library();
     test_engine();
+    test_filter();
     printf("selftest OK\n");
     return 0;
 }

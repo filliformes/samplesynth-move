@@ -8,7 +8,8 @@
  * Engine: the library index (index.json) is read at create. Patches load on a
  * worker thread into a RAM cache (LRU, Settings > Cache) and render_block swaps
  * them in with a trylock. Voices play 16-bit zones with cubic Hermite
- * interpolation, crossfaded loops and a per-voice ADSR. Filter and arp: next.
+ * interpolation, crossfaded loops, a per-voice 31-mode analog-modelled filter
+ * (filter.h) and ADSR. Arp: next.
  *
  * Threads: create/destroy/state restore run on the host loader thread;
  * on_midi, render_block and live set/get_param on the audio callback (no
@@ -35,6 +36,7 @@
 
 #include "library.h"
 #include "patch.h"
+#include "filter.h"
 
 #define SR          44100.0f
 #define MAX_VOICES  32
@@ -82,10 +84,7 @@ static const host_api_v1_t *g_host = NULL;
 
 /* ── Option tables ───────────────────────────────────────────────────────── */
 
-static const char *FILTER_MODES[] = {
-    "Off", "LP6", "LP12", "LP24", "Ladder", "MS-20", "HP6", "HP12", "HP24",
-    "BP12", "BP24", "Notch", "Peak", "Comb+", "Comb-", "Formant"
-};
+static const char *FILTER_MODES[N_FMODES];        /* names from FMODES (filter.h), filled at init */
 static const char *ARP_ONOFF[] = { "Off", "On", "Latch" };
 static const char *ARP_MODES[] = {
     "Up", "Down", "UpDown", "DownUp", "Up&Down", "Converge", "Diverge",
@@ -219,6 +218,9 @@ static const pdef_t PARAMS[P_COUNT] = {
 
 enum { ENV_OFF, ENV_A, ENV_D, ENV_S, ENV_R };
 
+#define FXF_LEN   441            /* filter mode crossfade: 10 ms */
+#define LOG2_20   4.3219281f     /* cutoff knob: 20 Hz .. 20 kHz */
+#define LOG2_1000 9.9657843f
 #define KILL_MS   5.0f           /* fast fade for stolen voices and patch swaps */
 #define EDGE_FADE 256            /* frames of fade before the end of a one-shot */
 
@@ -234,8 +236,15 @@ typedef struct {
     float env;
     float kill;                  /* 1 = alive; ramps to 0 when killed */
     int   killing;
-    float gl, gr;                /* velocity x zone gain x pan */
+    float g;                     /* velocity x zone gain x level match (before the filter) */
+    float pl, pr;                /* pan gains (after the filter) */
+    int   n;                     /* played note after Octave (keytrack) */
+    float vn;                    /* velocity 0..1 */
+    float fc_oct;                /* smoothed cutoff, log2 Hz */
+    int   fc_init;
+    float vac;                   /* LPG vactrol state */
     uint32_t age;
+    fstate_t fs[2][2];           /* [filter slot][channel]; two slots for the mode crossfade */
 } voice_t;
 
 /* ── Instance ────────────────────────────────────────────────────────────── */
@@ -287,6 +296,10 @@ typedef struct {
     voice_t  voices[MAX_VOICES];
     uint32_t age_counter;
     float    bend_st;
+
+    /* Filter mode crossfade (audio thread) */
+    int      fmode_cur, fmode_old, fslot;
+    int      fxf;                    /* crossfade samples left */
 } inst_t;
 
 static inline float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
@@ -565,6 +578,7 @@ static void *create_instance(const char *module_dir, const char *json_defaults) 
     snprintf(s->root, sizeof s->root, "%s", (root && *root) ? root : DEFAULT_ROOT);
     s->last_req = -1;
     s->cache_sel = (int)s->val[P_CACHE];
+    s->fmode_cur = s->fmode_old = (int)s->val[P_FMODE];
     favs_init(s);
 
     s->lib = lib_load(s->root);          /* loader thread: file I/O is fine here */
@@ -629,15 +643,22 @@ static void note_on(inst_t *s, int note, int vel) {
     if (!v) return;
 
     float va = s->val[P_VELAMP], vn = vel / 127.0f;
-    float g = ((1.0f - va) + va * vn * vn) * z->gain * p->gain_lin * (1.0f / 32768.0f);
+    v->g = ((1.0f - va) + va * vn * vn) * z->gain * p->gain_lin * (1.0f / 32768.0f);
     if (z->ch == 1) {                                      /* constant power, unity at centre */
         float th = (z->pan + 1.0f) * 0.78539816f;
-        v->gl = g * cosf(th) * 1.41421356f;
-        v->gr = g * sinf(th) * 1.41421356f;
+        v->pl = cosf(th) * 1.41421356f;
+        v->pr = sinf(th) * 1.41421356f;
     } else {                                               /* balance */
-        v->gl = g * (z->pan > 0 ? 1.0f - z->pan : 1.0f);
-        v->gr = g * (z->pan < 0 ? 1.0f + z->pan : 1.0f);
+        v->pl = z->pan > 0 ? 1.0f - z->pan : 1.0f;
+        v->pr = z->pan < 0 ? 1.0f + z->pan : 1.0f;
     }
+    v->n = n;
+    v->vn = vn;
+    v->fc_init = 0;
+    v->vac = 0.0f;
+    int comb = FMODES[s->fmode_cur].eng == FE_COMB || FMODES[s->fmode_old].eng == FE_COMB;
+    for (int sl = 0; sl < 2; sl++)
+        for (int c = 0; c < 2; c++) flt_reset(&v->fs[sl][c], comb);
     v->pp = p;
     v->z = z;
     v->note = note;
@@ -1059,12 +1080,45 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
     memset(mixl, 0, sizeof(float) * frames);
     memset(mixr, 0, sizeof(float) * frames);
 
+    /* Filter: a mode change crossfades old and new over 10 ms, both running. */
+    int fm = (int)s->val[P_FMODE];
+    if (fm != s->fmode_cur && fm >= 0 && fm < N_FMODES) {
+        s->fmode_old = s->fmode_cur;
+        s->fmode_cur = fm;
+        s->fslot ^= 1;
+        s->fxf = FXF_LEN;
+        for (int k = 0; k < MAX_VOICES; k++)
+            for (int c = 0; c < 2; c++) flt_reset(&s->voices[k].fs[s->fslot][c], FMODES[fm].eng == FE_COMB);
+    }
+    const fmode_t *mc = &FMODES[s->fmode_cur], *mo = &FMODES[s->fmode_old];
+    int slot = s->fslot, xfading = s->fxf > 0;
+    float base_oct = LOG2_20 + s->val[P_CUTOFF] * LOG2_1000;
+    float reso = s->val[P_RESO], kt = s->val[P_KEYTRACK], vcut = s->val[P_VELCUT];
+    const float vac_up = 1.0f - expf(-(float)frames / (0.006f * SR));   /* vactrol: fast on */
+    const float vac_dn = 1.0f - expf(-(float)frames / (0.150f * SR));   /* slow off */
+
     for (int k = 0; k < MAX_VOICES; k++) {
         voice_t *v = &s->voices[k];
         if (v->stage == ENV_OFF) continue;
         const zone_t *z = v->z;
         float inc = v->inc * bend;
         int stereo = z->ch == 2;
+
+        /* Per-voice cutoff: knob + keytrack + velocity, smoothed in octaves (~10 ms). */
+        float oct_t = base_oct + kt * (float)(v->n - 60) * (1.0f / 12.0f) + vcut * 4.0f * (v->vn - 1.0f);
+        if (!v->fc_init) { v->fc_oct = oct_t; v->fc_init = 1; }
+        else v->fc_oct += 0.3f * (oct_t - v->fc_oct);
+        float fc = exp2f(v->fc_oct), pos = (v->fc_oct - LOG2_20) * (1.0f / LOG2_1000);
+        v->vac += (v->env - v->vac) * (v->env > v->vac ? vac_up : vac_dn);
+        float fc_lpg = 20.0f * expf(logf(fc * (1.0f / 20.0f)) * powf(clampf(v->vac, 0.0f, 1.0f), 0.8f));
+        fcoef_t cc, co;
+        flt_coefs(mc, mc->eng == FE_LPG ? fc_lpg : fc, reso, pos, &cc);
+        if (xfading) flt_coefs(mo, mo->eng == FE_LPG ? fc_lpg : fc, reso, pos, &co);
+        fstate_t *fl = &v->fs[slot][0], *fr = &v->fs[slot][1];
+        fstate_t *ol = &v->fs[slot ^ 1][0], *orr = &v->fs[slot ^ 1][1];
+        flt_guard(fl);
+        if (stereo) flt_guard(fr);
+
         for (int i = 0; i < frames; i++) {
             switch (v->stage) {
             case ENV_A: v->env += a_inc; if (v->env >= 1.0f) { v->env = 1.0f; v->stage = ENV_D; } break;
@@ -1080,10 +1134,27 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
                 int left = z->frames - 1 - v->ip;
                 if (left < EDGE_FADE) g *= (float)(left > 0 ? left : 0) * (1.0f / EDGE_FADE);
             }
-            float l = read_ch(z, v->ip, v->fr, 0, v->looping);
-            float r = stereo ? read_ch(z, v->ip, v->fr, 1, v->looping) : l;
-            mixl[i] += l * g * v->gl;
-            mixr[i] += r * g * v->gr;
+            float l = read_ch(z, v->ip, v->fr, 0, v->looping) * v->g;
+            float yl = flt_tick(mc, fl, &cc, l), yr;
+            if (stereo) {
+                float r = read_ch(z, v->ip, v->fr, 1, v->looping) * v->g;
+                yr = flt_tick(mc, fr, &cc, r);
+                if (xfading) {
+                    float w = clampf((float)(FXF_LEN - s->fxf + i) * (1.0f / FXF_LEN), 0.0f, 1.0f);
+                    float a = flt_tick(mo, ol, &co, l), b = flt_tick(mo, orr, &co, r);
+                    yl = a + (yl - a) * w;
+                    yr = b + (yr - b) * w;
+                }
+            } else {
+                if (xfading) {
+                    float w = clampf((float)(FXF_LEN - s->fxf + i) * (1.0f / FXF_LEN), 0.0f, 1.0f);
+                    float a = flt_tick(mo, ol, &co, l);
+                    yl = a + (yl - a) * w;
+                }
+                yr = yl;
+            }
+            mixl[i] += yl * g * v->pl;
+            mixr[i] += yr * g * v->pr;
 
             v->fr += inc;
             int adv = (int)v->fr;
@@ -1098,6 +1169,8 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
             }
         }
     }
+
+    if (s->fxf > 0) s->fxf = s->fxf > frames ? s->fxf - frames : 0;
 
     for (int i = 0; i < frames; i++) {
         out_lr[i * 2]     = (int16_t)(softclip(mixl[i] * vol) * 32767.0f);
@@ -1127,6 +1200,7 @@ static int get_error(void *instance, char *buf, int len) {
 plugin_api_v2_t *move_plugin_init_v2(const host_api_v1_t *host) {
     g_host = host;
     init_time_table();
+    for (int i = 0; i < N_FMODES; i++) FILTER_MODES[i] = FMODES[i].name;
     static plugin_api_v2_t api = {
         .api_version      = 2,
         .create_instance  = create_instance,

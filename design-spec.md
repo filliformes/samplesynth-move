@@ -95,25 +95,36 @@ python tools/sfm_import.py --out <out> --reindex
 ### 4.3 Amp envelope
 Linear-attack, exponential decay/release ADSR per voice. Attack, Decay, Release and Glide are **time enums**: 128 log steps from 0 ms, then 1 ms to 30 s. The knob is exponential and shows readable values (`12.5 ms`, `1.20 s`); host floats only map linearly. Sustain 0–100 %.
 
-### 4.4 Multimode filter (per voice)
-Shared cutoff and resonance, keytrack (Settings, default 50 %), velocity → cutoff (Settings). Cutoff 20 Hz–20 kHz exponential, smoothed per sample (~10 ms).
+### 4.4 Multimode filter (per voice), `src/dsp/filter.h`
+Shared cutoff and resonance, keytrack (Settings, default 50 %), velocity → cutoff (Settings, up to −4 octaves at low velocity). Cutoff 20 Hz–20 kHz exponential, smoothed per voice in octaves (~10 ms). The filter sits before the amp envelope; stereo zones get one filter per channel.
 
-| Mode | Implementation |
-|---|---|
-| LP6 | one-pole |
-| LP12 | TPT SVF low-pass |
-| LP24 | two cascaded SVFs |
-| Ladder | 4-pole Moog-style ZDF ladder (Schwoog reference in `charlesvestal/schwung-filter`) |
-| MS-20 | Korg-35 style (reuse from Aphex) |
-| HP6 / HP12 / HP24 | one-pole / SVF / cascaded |
-| BP12 / BP24 | SVF band-pass, Q-normalised (multiply by 1/Q) |
-| Notch | SVF notch |
-| Peak | SVF peak |
-| Comb+ / Comb− | short feedback comb tuned by cutoff, resonance = feedback |
-| Formant | 3 parallel band-passes morphing A-E-I-O-U along the cutoff knob |
-| Off | bypass |
+**31 modes in one Mode list**, every one an analog model taken from another Filliformes instrument (all MIT, clean-room from public VA math):
 
-**16 modes.** Changing mode crossfades over 10 ms (old and new filter both run for that window) to avoid pops. A transparent soft-clip sits on the output only (no Drive control, per D3).
+| Mode | Model | From |
+|---|---|---|
+| Off | bypass | |
+| LP6 / HP6 | TPT one-pole | |
+| LP12 / HP12 / BP12 / Notch / Peak | Cytomic trapezoidal SVF (BP unity-peak) | Fizzik |
+| LP24 | two cascaded SVFs, resonance on stage 2 | |
+| SEM | soft-resonance SVF voicing | Fizzik |
+| Steiner | driven SVF voicing | Fizzik |
+| MS-20 / MS-20 HP | Korg-35 LP and HP, Pirkle AN-5 / AN-7 (Rev 1) | Aphex |
+| MS-20 OTA | late MS-20 OTA LP, symmetric feedback clip (Rev 2) | Aphex |
+| Moog / Moog 2P | ZDF transistor ladder, tanh feedback, passband restore | Fizzik |
+| Moog NL | Huovilainen "New Moog", every stage saturates, 2× oversampled | Res |
+| Prophet / Oberheim / TB-303 / Vintage | ladder voicings (feedback ceiling + input drive) | Fizzik |
+| HP24 / BP24 | ladder binomial taps | Fizzik / Forge |
+| Jupiter | IR3109 OTA ladder, diff-pair feedback, no passband compensation | JX |
+| VCS3 | EMS transistor-diode ladder, clipped loop | Krautdrums |
+| Acid | LXR-style Chamberlin SVF pushed to Q ~30, tanh-limited, 2× | Forge |
+| Sherman | SVF with saturating band integrator + Van der Pol self-oscillation | Sher |
+| LPG | vactrol low-pass gate: cutoff follows the voice envelope (6 ms on, 150 ms off) | Fouille |
+| Comb+ / Comb− | feedback comb tuned by cutoff, resonance = feedback | Forge |
+| Formant | 3 parallel band-passes morphing A-E-I-O-U along the cutoff | |
+
+Changing mode crossfades over 10 ms (old and new filter both run for that window). A transparent soft-clip sits on the output only (no Drive control, per D3). Every mode is bounded at full resonance under a fast full-range sweep with loud noise (peak < 4× input) and sits within 1 dB of Off in its passband (tests/harness.c `test_filter`).
+
+**Measured cost on the Move (A72), ns per sample per channel:** SVF family 17–37, Korg-35 70–80, ladders 84–99, Moog NL 151, Comb 45–65, Formant 41. Worst realistic case, 16 mono voices on Moog NL ≈ 0.3 ms of the 2.9 ms block; 32 stereo voices on Moog NL during a mode crossfade would not fit, so keep that combination in mind when testing.
 
 ### 4.5 Arpeggiator (built in, before the voice allocator)
 - **Sync**: `host->get_beat_position()` when transport runs (phase-locked to Move), otherwise free-run at `host->get_bpm()`, fallback 120. Guard every host pointer.
