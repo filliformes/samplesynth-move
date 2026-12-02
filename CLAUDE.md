@@ -1,0 +1,64 @@
+# SampleSynth (samplesynth-move)
+
+Simplex multisample synth for Ableton Move, a Schwung **sound_generator**. You pick a synth, then a patch, and play it through an ADSR, a 16-mode filter and a built-in arpeggiator. It loads curated multisample libraries (Samples From Mars first) from one folder on the Move.
+
+- **Spec (source of truth):** [design-spec.md](design-spec.md). Library facts and prior art: [docs/library-analysis.md](docs/library-analysis.md)
+- **Module id:** `samplesynth` · **Repo:** `filliformes/samplesynth-move` (default branch `master`)
+- **Author / attribution:** `Filliformes` everywhere (module.json, LICENSE, file headers), never a personal name
+- **License:** MIT
+
+## Pipeline status
+- [x] Stage 1: Design (2026-12-02): decisions D1–D4 in the spec
+- [x] Stage 3: Scaffold (2026-12-02): full param surface, placeholder sine voice, builds for ARM64, self-test passes
+- [ ] Stage 4: Code: importer (`tools/sfm_import.py`) first, then the DSP
+- [ ] Stages 5–10: DSP review, build, device test, UI review, release, catalog
+
+## Layout (target)
+```
+src/dsp/samplesynth.c     plugin_api_v2 entry, params, state, ui_hierarchy, chain_params
+src/dsp/patch_loader.c    patch.sfz subset parser + async worker + LRU cache (from mello wav_bank.c)
+src/dsp/voice.c           Hermite playback, loops, ADSR
+src/dsp/filter.c          16 filter modes with 10 ms mode crossfade
+src/dsp/arp.c             arpeggiator (modes, patterns, mutate, ratchet)
+src/module.json           ui_hierarchy + chain_params (static parts)
+tools/sfm_import.py       desktop importer: .adg → patch.sfz + 16-bit WAVs + index.json
+scripts/push_library.sh   rsync library to the Move (checks free space)
+```
+
+## Data on the Move
+```
+/data/UserData/schwung/samplesynth/
+  index.json  favourites.json
+  library/<Synth>/<Category> - <Patch>/patch.sfz + NNN_V.wav
+```
+Source library on the desktop: `D:\0. SAMPLES && BANQUES DE SONS\SAMPLES FROM MARS\SYNTHS FROM MARS` (17 synths, 607 `.adg` presets, 44.1 kHz / 24-bit, mostly mono, chromatic).
+
+## Hard rules
+- `api_version: 2`, `component_type: "sound_generator"` at the module.json root **and** inside `capabilities`.
+- Serve `get_param("ui_hierarchy")` and a **dynamic** `get_param("chain_params")`: the Synth/Patch/Fav enums change at runtime. Keep the static module.json in sync for the fixed params.
+- Root level `knobs` mirror the Patch page. Sub-level `params` are string arrays, and each sub-level has a `name`.
+- `get_param` returns **-1** for unknown keys. Enums return option strings, and `set_param` accepts the string or a numeric index. Direct keys return raw values (no units).
+- Trigger params (Add Fav, Fav Up/Down/Remove, Rescan) are `"access":"write"` momentary triggers (Schwung ≥1.0), handled in `fire_trigger()`.
+- Envelope and glide times are **time enums** (128 log steps, 0 ms then 1 ms to 30 s) so the knob is exponential and the display readable. Floats map linearly on the host.
+- Enum `set_param` accepts the option name or a pure integer index (`parse_index`), never `atoi` of an unknown name.
+- **Audio thread:** no malloc, free, file I/O, logging or blocking locks. Patch loading posts to a worker, and `render_block` swaps with `trylock`.
+- Every user param goes through `get_param("state")` / `set_param("state")`, with a whitespace-tolerant JSON parser.
+- Guard every host callback (`get_bpm`, `get_beat_position`, `get_clock_status`) for NULL. Never declare host_api fields beyond what the Schwung header has.
+- Build with the docker create + cp pattern. Check the container exit code explicitly (Git Bash `set -e` does not propagate it). Verify new strings with `strings dsp.so`.
+- module.json changes need a full Move power cycle to take effect.
+
+## Params live in one table
+`PARAMS[]` in `src/dsp/samplesynth.c` is the single source of truth: chain_params, get/set, and state are all generated from it. `scripts/test.sh` runs the host-side self-test (`tests/harness.c`) and rewrites `chain_params` + `ui_hierarchy` in `src/module.json` from the DSP. **Never hand-edit those two blocks in module.json**; edit `PARAMS[]` / `UI_HIERARCHY` and rerun `scripts/test.sh`.
+
+## Build, test, deploy
+```bash
+bash scripts/test.sh      # self-test + sync module.json (Docker, native gcc)
+bash scripts/build.sh     # ARM64 cross-compile → dist/samplesynth/dsp.so + tarball
+bash scripts/install.sh   # deploy module to move.local (md5-verified)
+```
+
+## Reuse
+- `mello-move/src/dsp/wav_bank.{c,h}`: 16-bit WAV loader and async bank loader (`bank_loader_thread`, `check_and_swap_pending`)
+- `aphex-move`: Korg-35 filter for the MS-20 mode
+- `charlesvestal/schwung-filter`: Schwoog ladder reference
+- `charlesvestal/schwung-mrsample`: smpl-chunk loop parsing, AHDSR shape

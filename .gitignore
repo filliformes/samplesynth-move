@@ -1,0 +1,27 @@
+# Build artefacts
+dist/
+build/
+*.so
+*.o
+*.a
+*.tar.gz
+
+# Converted sample libraries: commercial content (Samples From Mars), never committed.
+library/
+out/
+*.wav
+*.aif
+*.aiff
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*~
+__pycache__/
+.claude/
+*.local
+.env

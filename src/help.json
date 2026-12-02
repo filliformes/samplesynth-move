@@ -1,0 +1,19 @@
+{
+  "title": "SampleSynth",
+  "children": [
+    { "title": "Patch", "lines": [
+      "Synth: library to browse", "Patch: load a patch", "Fav: load a favourite",
+      "Add Fav: save current", "Octave: -3 to +3", "Cutoff / Release / Volume" ] },
+    { "title": "Sound", "lines": [
+      "Attack Decay Sustain", "Release: amp envelope", "Mode: 16 filter types",
+      "Cutoff / Reso / Volume", "Menu: Keytrack,", " Vel>Cutoff" ] },
+    { "title": "Arp", "lines": [
+      "Arp: Off / On / Latch", "Mode: 14 orders", "Rate: synced divisions",
+      "Octaves / Gate / Swing", "Pattern: 16 rhythms", "Mutate: variations",
+      "Menu: Oct Mode, Ratchet,", " Ratchet %, Velocity" ] },
+    { "title": "Settings", "lines": [
+      "MIDI Ch / Voices / Glide", "Bend Range / Vel>Amp", "Defaults: Preset/Neutral",
+      "Cache: patch RAM cache", "Fav Edit: Add/Replace", "Menu: Fav Up/Down/Remove,",
+      " Rescan library" ] }
+  ]
+}
