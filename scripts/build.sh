@@ -26,6 +26,8 @@ CONTAINER=$(MSYS_NO_PATHCONV=1 docker create "$IMAGE" \
       -I /build/src/dsp \
       -o /build/dist/$MODULE_ID/dsp.so \
       /build/src/dsp/samplesynth.c \
+      /build/src/dsp/library.c \
+      /build/src/dsp/patch.c \
       -lm -lpthread && \
     cd /build/dist && tar -czf /build/dist/$MODULE_ID-module.tar.gz $MODULE_ID/")
 

@@ -78,9 +78,11 @@ python tools/sfm_import.py --out <out> --reindex
 ## 4. Engine (`src/dsp/samplesynth.c`)
 
 ### 4.1 Patch loading
-- On Synth/Patch/Fav change, `set_param` posts a request. A **worker thread** parses `patch.sfz`, reads the WAVs into one contiguous `int16` arena and builds a **zone map**: `zone_idx[128 notes][N vel layers]`. `render_block` swaps it in with a `trylock` (Mello pattern). Never malloc, free or do file I/O on the audio thread. The old patch is freed on the worker after the swap.
-- During the swap, voices of the old patch get a fast 5 ms release.
-- **LRU cache**: loaded patches stay resident up to **512 MB** (Settings: 0/256/512/1024). Favourites and recent patches reload instantly.
+- On Synth/Patch/Fav change, `set_param` posts a lock-free request (atomic generation + `sem_post`). A **worker thread** (pinned to cores 0–2) parses `patch.sfz`, reads the WAVs into one contiguous `int16` arena and builds per-note zone lists. `render_block` swaps it in with a `trylock` (Mello pattern). Never malloc, free or do file I/O on the audio thread. A newer request supersedes a load in flight (it stays cached, unpublished).
+- During the swap, voices of the old patch get a fast 5 ms release. The old patch stays referenced until its last voice is gone; a further swap waits for that (≤ 5 ms).
+- **LRU cache**: the worker owns every loaded patch and is the only thread that frees one. Patches stay resident up to **256 MB** (Settings: Off/128/256/384 MB), counting the playing one; the playing, outgoing and pending patches are never evicted. Recent patches reload instantly.
+- **Rescan** reloads `index.json` on the worker; the audio thread adopts it, remaps the current synth/patch by folder name, and the old index is freed 2 s later (get_param on other threads may still read it).
+- **Preset defaults** (Defaults = Preset) apply the patch's `<global>` envelope, vel→amp and bend range on a live patch change only, never on state restore. Neutral keeps the knob values.
 - Per-patch **auto level match**: RMS measured at import time (stored in index), and a gain trim makes patches comparable.
 
 ### 4.2 Voices
@@ -148,7 +150,7 @@ Shared cutoff and resonance, keytrack (Settings, default 50 %), velocity → cut
 
 ## 7. Budgets
 - **CPU**: 16 voices × (Hermite + SVF/ladder + ADSR) at 44.1 kHz / 128 frames. Comfortably under the A72 budget; Comb/Formant are the heavy modes, so measure them.
-- **RAM**: one patch median ~30 MB, max ~240 MB (Full). The cache defaults to 512 MB of Move's 4 GB.
+- **RAM**: Move has **1.85 GB** total, ~1.1 GB available with Move running (measured 2026-12-02). One patch median ~30 MB, max ~240 MB (Full). Cache default 256 MB, max 384 MB; worst case in flight is playing + outgoing + loading patch.
 - **Disk**: Full ~22 GB for all 17 synths; Lite ~7–8 GB. Per-synth sizes are in the analysis doc.
 
 ## 8. Out of scope for v0.1

@@ -5,10 +5,15 @@
  *
  * API: plugin_api_v2_t. Audio: 44100 Hz, 128 frames/block, stereo interleaved int16.
  *
- * SCAFFOLD STAGE: the full parameter surface (pages, enums, state, chain_params,
- * ui_hierarchy) is real. The sound is a placeholder sine voice with the real ADSR
- * so the module can be built, loaded and navigated on the device before the
- * sampler, filter and arp land (Stage 4, see design-spec.md).
+ * Engine: the library index (index.json) is read at create. Patches load on a
+ * worker thread into a RAM cache (LRU, Settings > Cache) and render_block swaps
+ * them in with a trylock. Voices play 16-bit zones with cubic Hermite
+ * interpolation, crossfaded loops and a per-voice ADSR. Filter and arp: next.
+ *
+ * Threads: create/destroy/state restore run on the host loader thread;
+ * on_midi, render_block and live set/get_param on the audio callback (no
+ * malloc, free, file I/O or blocking locks there). The worker owns every
+ * loaded patch and is the only thread that frees one.
  *
  * Pages: root/Patch [synth patch fav add_fav octave cutoff release volume]
  *        Sound      [attack decay sustain release flt_mode cutoff reso volume]
@@ -16,19 +21,29 @@
  *        Settings   [midi_ch voices glide bend vel_amp defaults cache fav_edit]
  */
 
+#define _GNU_SOURCE
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
 #include <stdint.h>
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
+#include <time.h>
+
+#include "library.h"
+#include "patch.h"
 
 #define SR          44100.0f
 #define MAX_VOICES  32
 #define N_TIMES     128
 #define N_FAVS      32
-#define MAX_SYNTHS  64
-#define MAX_PATCHES 128      /* MAX_ENUM_OPTIONS on the host is 128 */
-#define NAME_LEN    48
+#define NAME_LEN    LIB_NAME_LEN
+#define CACHE_MAX   48           /* resident patches, whatever their size */
+#define N_RETIRED   4            /* old library indexes awaiting free */
+#define DEFAULT_ROOT "/data/UserData/schwung/samplesynth"
 
 /* ── Host API (mirrors schwung src/host/plugin_api_v1.h; never add fields) ── */
 
@@ -89,7 +104,7 @@ static const char *ARP_VELS[]     = { "Played", "Fixed", "Accent" };
 static const char *MIDI_CHS[]     = { "All", "1","2","3","4","5","6","7","8",
                                       "9","10","11","12","13","14","15","16" };
 static const char *DEFAULTS[]     = { "Preset", "Neutral" };
-static const char *CACHES[]       = { "Off", "256 MB", "512 MB", "1 GB" };
+static const char *CACHES[]       = { "Off", "128 MB", "256 MB", "384 MB" };   /* Move: 1.85 GB RAM */
 static const char *FAV_EDITS[]    = { "Add", "Replace" };
 static const char *OFF_ON[]       = { "Off", "On" };
 
@@ -199,33 +214,75 @@ static const pdef_t PARAMS[P_COUNT] = {
     [P_RESCAN]     = G("rescan",     "Rescan"),
 };
 
-/* ── Voices (placeholder sine; replaced by sample playback in Stage 4) ───── */
+
+/* ── Voices ──────────────────────────────────────────────────────────────── */
 
 enum { ENV_OFF, ENV_A, ENV_D, ENV_S, ENV_R };
 
+#define KILL_MS   5.0f           /* fast fade for stolen voices and patch swaps */
+#define EDGE_FADE 256            /* frames of fade before the end of a one-shot */
+
 typedef struct {
     int   stage;
-    int   note;
-    float vel;
-    float phase, inc;
+    int   note;                  /* as received (note-off match) */
+    const patch_t *pp;           /* patch the zone belongs to */
+    const zone_t  *z;
+    int   ip;                    /* integer read position (frames) */
+    float fr;                    /* fractional position */
+    float inc;                   /* rate before bend */
+    int   looping;
     float env;
+    float kill;                  /* 1 = alive; ramps to 0 when killed */
+    int   killing;
+    float gl, gr;                /* velocity x zone gain x pan */
     uint32_t age;
 } voice_t;
 
 /* ── Instance ────────────────────────────────────────────────────────────── */
 
 typedef struct {
+    patch_t *p;
+    char     key[2 * LIB_NAME_LEN + 2];
+    uint32_t lru;
+} centry_t;
+
+typedef struct {
     float val[P_COUNT];              /* enum/time/int params hold their index/value */
 
-    /* Library (filled from index.json in Stage 4) */
-    int  n_synths, n_patches;
-    char synth_names[MAX_SYNTHS][NAME_LEN];
-    char patch_names[MAX_PATCHES][NAME_LEN];
-    int  cur_synth, cur_patch;
+    /* Library: published lib_t, swapped by the audio thread after a rescan */
+    char   root[256];
+    lib_t *lib;
+    int    cur_synth;
+    int    synth_patch[LIB_MAX_SYNTHS];  /* remembered patch per synth */
+    int    last_req;                 /* synth<<8 | patch of the last request, -1 none */
+    int    restoring;                /* set_param("state") in progress */
 
-    /* Favourites (favourites.json in Stage 4) */
+    /* Favourites (favourites.json: next step) */
     char fav_label[N_FAVS][NAME_LEN];
     int  cur_fav;
+
+    /* Worker <-> audio */
+    pthread_t       th;
+    int             th_ok;
+    pthread_mutex_t mu;
+    sem_t           sem;
+    int             quit;            /* atomic */
+    int             req_gen;         /* atomic, bumped per request */
+    int             req_packed;      /* atomic: synth<<16 | patch<<1 | apply */
+    int             req_rescan;      /* atomic */
+    int             has_pending;     /* atomic hint: pending or pending_lib set */
+    patch_t        *pending;         /* under mu */
+    int             pending_gen, pending_apply;
+    lib_t          *pending_lib;     /* under mu */
+    lib_t          *retired[N_RETIRED];      /* under mu */
+    double          retired_t[N_RETIRED];    /* worker clock, 0 = not stamped yet */
+    patch_t        *cur;             /* written by audio under mu */
+    patch_t        *prev;            /* outgoing patch while its voices fade */
+    centry_t        cache[CACHE_MAX];/* worker only (eviction under mu) */
+    uint32_t        lru_clock;
+    char            err[2][128];     /* worker-side load error, double-buffered */
+    int             err_idx;         /* atomic: buffer get_error reads */
+    int             cache_sel;       /* atomic copy of the Cache param for the worker */
 
     voice_t  voices[MAX_VOICES];
     uint32_t age_counter;
@@ -266,38 +323,233 @@ static int json_esc(char *buf, int len, const char *s) {
     return n;
 }
 
-/* ── Dynamic enums: synth / patch / fav ──────────────────────────────────── */
+/* ── Library access + dynamic enums: synth / patch / fav ─────────────────── */
 
+static const lib_synth_t *cur_syn(const inst_t *s) {
+    const lib_t *l = s->lib;
+    return (l && s->cur_synth >= 0 && s->cur_synth < l->n_synths) ? &l->synths[s->cur_synth] : NULL;
+}
+
+static int cur_patch_idx(const inst_t *s) {
+    const lib_synth_t *sy = cur_syn(s);
+    if (!sy) return 0;
+    int p = s->synth_patch[s->cur_synth];
+    return (p >= 0 && p < sy->n_patches) ? p : 0;
+}
+
+/* Every dynamic enum has at least one option so the host always has a label. */
 static int dyn_count(const inst_t *s, int p) {
-    if (p == P_SYNTH) return s->n_synths;
-    if (p == P_PATCH) return s->n_patches;
+    if (p == P_SYNTH) return (s->lib && s->lib->n_synths) ? s->lib->n_synths : 1;
+    if (p == P_PATCH) { const lib_synth_t *sy = cur_syn(s); return sy ? sy->n_patches : 1; }
     return N_FAVS;
 }
 
 static const char *dyn_name(const inst_t *s, int p, int i) {
-    if (p == P_SYNTH) return s->synth_names[i];
-    if (p == P_PATCH) return s->patch_names[i];
+    if (p == P_SYNTH) return (s->lib && i < s->lib->n_synths) ? s->lib->synths[i].name : "(no library)";
+    if (p == P_PATCH) { const lib_synth_t *sy = cur_syn(s); return (sy && i < sy->n_patches) ? sy->patches[i].dir : "(none)"; }
     return s->fav_label[i];
 }
 
-static int *dyn_cur(inst_t *s, int p) {
-    if (p == P_SYNTH) return &s->cur_synth;
-    if (p == P_PATCH) return &s->cur_patch;
-    return &s->cur_fav;
+static int dyn_cur(const inst_t *s, int p) {
+    if (p == P_SYNTH) return s->cur_synth;
+    if (p == P_PATCH) return cur_patch_idx(s);
+    return s->cur_fav;
 }
 
-static void library_scan(inst_t *s) {
-    /* Stage 4: read /data/UserData/schwung/samplesynth/index.json. */
-    s->n_synths = 1;
-    snprintf(s->synth_names[0], NAME_LEN, "(no library)");
-    s->n_patches = 1;
-    snprintf(s->patch_names[0], NAME_LEN, "(none)");
-    s->cur_synth = s->cur_patch = 0;
+/* Index of a synth/patch by display name or folder name, else a pure index. */
+static int dyn_find(const inst_t *s, int p, const char *val) {
+    int n = dyn_count(s, p);
+    for (int i = 0; i < n; i++) if (strcmp(val, dyn_name(s, p, i)) == 0) return i;
+    if (p == P_SYNTH && s->lib)
+        for (int i = 0; i < s->lib->n_synths; i++) if (strcmp(val, s->lib->synths[i].dir) == 0) return i;
+    int idx = parse_index(val);
+    return (idx >= 0 && idx < n) ? idx : -1;
 }
 
 static void favs_init(inst_t *s) {
     for (int i = 0; i < N_FAVS; i++) snprintf(s->fav_label[i], NAME_LEN, "%02d --", i + 1);
     s->cur_fav = 0;
+}
+
+/* ── Load requests (any thread; lock-free) ───────────────────────────────── */
+
+static void request_load(inst_t *s, int force) {
+    const lib_synth_t *sy = cur_syn(s);
+    if (!sy || !sy->n_patches) return;
+    int pi = cur_patch_idx(s);
+    int key = (s->cur_synth << 8) | pi;
+    if (!force && key == s->last_req) return;
+    s->last_req = key;
+    int apply = !s->restoring && (int)s->val[P_DEFAULTS] == 0;
+    __atomic_store_n(&s->req_packed, (s->cur_synth << 16) | (pi << 1) | apply, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&s->req_gen, 1, __ATOMIC_RELEASE);
+    sem_post(&s->sem);
+}
+
+static void request_rescan(inst_t *s) {
+    __atomic_store_n(&s->req_rescan, 1, __ATOMIC_RELEASE);
+    sem_post(&s->sem);
+}
+
+/* ── Worker thread ───────────────────────────────────────────────────────── */
+
+static double now_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static size_t cache_budget(const inst_t *s) {
+    static const size_t MB = 1024 * 1024;
+    switch (__atomic_load_n(&s->cache_sel, __ATOMIC_RELAXED)) {
+    case 1:  return 128 * MB;
+    case 2:  return 256 * MB;
+    case 3:  return 384 * MB;
+    default: return 0;
+    }
+}
+
+static int in_use(const inst_t *s, const patch_t *p) {
+    return p == s->cur || p == __atomic_load_n(&s->prev, __ATOMIC_ACQUIRE) || p == s->pending;
+}
+
+/* Under mu: unlink LRU entries not in use until `need` more bytes fit the
+ * budget (the incoming patch counts against it). Returns the unlinked patches
+ * in out[] so the caller frees them after unlocking. */
+static int cache_evict(inst_t *s, size_t need, const patch_t *keep, patch_t **out) {
+    size_t budget = cache_budget(s), total = 0;
+    int nout = 0, used = 0;
+    for (int i = 0; i < CACHE_MAX; i++) if (s->cache[i].p) { total += s->cache[i].p->bytes; used++; }
+    for (;;) {
+        int over = total + need > budget || used >= CACHE_MAX;
+        if (!over) break;
+        int victim = -1;
+        for (int i = 0; i < CACHE_MAX; i++) {
+            centry_t *e = &s->cache[i];
+            if (!e->p || e->p == keep || in_use(s, e->p)) continue;
+            if (victim < 0 || e->lru < s->cache[victim].lru) victim = i;
+        }
+        if (victim < 0) break;
+        total -= s->cache[victim].p->bytes;
+        used--;
+        out[nout++] = s->cache[victim].p;
+        s->cache[victim].p = NULL;
+    }
+    return nout;
+}
+
+static void worker_free_retired(inst_t *s, int all) {
+    double t = now_s();
+    lib_t *dead[N_RETIRED];
+    int nd = 0;
+    pthread_mutex_lock(&s->mu);
+    for (int i = 0; i < N_RETIRED; i++) {
+        if (!s->retired[i]) continue;
+        if (s->retired_t[i] == 0) s->retired_t[i] = t;
+        /* Grace period: get_param on other threads may still read the old index. */
+        if (all || t - s->retired_t[i] > 2.0) { dead[nd++] = s->retired[i]; s->retired[i] = NULL; }
+    }
+    pthread_mutex_unlock(&s->mu);
+    for (int i = 0; i < nd; i++) free(dead[i]);
+}
+
+/* Worker only: write the idle buffer, then flip, so readers never see a torn string. */
+static void set_err(inst_t *s, const char *fmt, const char *a, const char *b) {
+    int next = !__atomic_load_n(&s->err_idx, __ATOMIC_RELAXED);
+    snprintf(s->err[next], sizeof s->err[next], fmt, a, b);
+    __atomic_store_n(&s->err_idx, next, __ATOMIC_RELEASE);
+}
+
+static void worker_load(inst_t *s, int gen) {
+    int packed = __atomic_load_n(&s->req_packed, __ATOMIC_RELAXED);
+    int si = packed >> 16, pi = (packed >> 1) & 0x7FFF, apply = packed & 1;
+    const lib_t *lib = __atomic_load_n(&s->lib, __ATOMIC_ACQUIRE);   /* retired libs outlive this call (2 s grace) */
+    if (!lib || si >= lib->n_synths || pi >= lib->synths[si].n_patches) return;
+    const lib_synth_t *sy = &lib->synths[si];
+    const lib_patch_t *lp = &sy->patches[pi];
+
+    char key[sizeof s->cache[0].key], dir[640];
+    snprintf(key, sizeof key, "%s/%s", sy->dir, lp->dir);
+    snprintf(dir, sizeof dir, "%s/library/%s", s->root, key);
+    float gain_db = lp->gain_db;
+    size_t est = lp->bytes > 0 ? (size_t)lp->bytes : 0;
+
+    patch_t *p = NULL, *dead[CACHE_MAX];
+    int nd = 0;
+    pthread_mutex_lock(&s->mu);
+    for (int i = 0; i < CACHE_MAX; i++)
+        if (s->cache[i].p && !strcmp(s->cache[i].key, key)) { p = s->cache[i].p; s->cache[i].lru = ++s->lru_clock; break; }
+    nd = cache_evict(s, p ? 0 : est, p, dead);    /* also trims after a smaller Cache setting */
+    pthread_mutex_unlock(&s->mu);
+    for (int i = 0; i < nd; i++) patch_free(dead[i]);
+
+    if (!p) {
+        p = patch_load(dir, gain_db);
+        if (!p) { set_err(s, "Out of memory loading %s", lp->dir, ""); return; }
+        set_err(s, p->err[0] ? "%s: %s" : "", lp->dir, p->err);
+        pthread_mutex_lock(&s->mu);
+        nd = cache_evict(s, p->bytes, NULL, dead);   /* real size, may differ from the estimate */
+        int slot = -1;
+        for (int i = 0; i < CACHE_MAX && slot < 0; i++) if (!s->cache[i].p) slot = i;
+        if (slot >= 0) {
+            s->cache[slot].p = p;
+            snprintf(s->cache[slot].key, sizeof s->cache[slot].key, "%s", key);
+            s->cache[slot].lru = ++s->lru_clock;
+        }
+        pthread_mutex_unlock(&s->mu);
+        for (int i = 0; i < nd; i++) patch_free(dead[i]);
+        if (slot < 0) { patch_free(p); set_err(s, "Cache full", "", ""); return; }
+    } else {
+        set_err(s, "", "", "");
+    }
+
+    /* A newer request supersedes this one: keep it cached, do not publish. */
+    if (__atomic_load_n(&s->req_gen, __ATOMIC_ACQUIRE) != gen) return;
+    pthread_mutex_lock(&s->mu);
+    s->pending = p;
+    s->pending_gen = gen;
+    s->pending_apply = apply;
+    __atomic_store_n(&s->has_pending, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&s->mu);
+}
+
+static void *worker_main(void *arg) {
+    inst_t *s = (inst_t *)arg;
+#ifdef __linux__
+    cpu_set_t cs;                     /* keep core 3 for the audio callback */
+    CPU_ZERO(&cs);
+    for (int c = 0; c < 3; c++) CPU_SET(c, &cs);
+    pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+#endif
+    int done_gen = 0;
+    while (!__atomic_load_n(&s->quit, __ATOMIC_ACQUIRE)) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 250 * 1000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        while (sem_timedwait(&s->sem, &ts) == -1 && errno == EINTR) {}
+        if (__atomic_load_n(&s->quit, __ATOMIC_ACQUIRE)) break;
+
+        if (__atomic_exchange_n(&s->req_rescan, 0, __ATOMIC_ACQ_REL)) {
+            lib_t *nl = lib_load(s->root);
+            if (nl) {
+                pthread_mutex_lock(&s->mu);
+                lib_t *old = s->pending_lib;   /* never published: free it */
+                s->pending_lib = nl;
+                __atomic_store_n(&s->has_pending, 1, __ATOMIC_RELEASE);
+                pthread_mutex_unlock(&s->mu);
+                free(old);
+            }
+        }
+        worker_free_retired(s, 0);
+
+        int gen = __atomic_load_n(&s->req_gen, __ATOMIC_ACQUIRE);
+        if (gen != done_gen) {
+            worker_load(s, gen);
+            done_gen = gen;
+        }
+    }
+    return NULL;
 }
 
 /* ── Lifecycle ───────────────────────────────────────────────────────────── */
@@ -309,44 +561,110 @@ static void *create_instance(const char *module_dir, const char *json_defaults) 
         const pdef_t *d = &PARAMS[i];
         s->val[i] = (d->type == PT_TIME) ? (float)time_idx_for_ms(d->def) : d->def;
     }
-    library_scan(s);
+    const char *root = getenv("SAMPLESYNTH_ROOT");
+    snprintf(s->root, sizeof s->root, "%s", (root && *root) ? root : DEFAULT_ROOT);
+    s->last_req = -1;
+    s->cache_sel = (int)s->val[P_CACHE];
     favs_init(s);
+
+    s->lib = lib_load(s->root);          /* loader thread: file I/O is fine here */
+    pthread_mutex_init(&s->mu, NULL);
+    sem_init(&s->sem, 0, 0);
+    s->th_ok = pthread_create(&s->th, NULL, worker_main, s) == 0;
+    request_load(s, 1);                  /* first patch of the first synth */
     return s;
 }
 
 static void destroy_instance(void *instance) {
-    free(instance);
+    inst_t *s = (inst_t *)instance;
+    if (!s) return;
+    __atomic_store_n(&s->quit, 1, __ATOMIC_RELEASE);
+    sem_post(&s->sem);
+    if (s->th_ok) pthread_join(s->th, NULL);
+    worker_free_retired(s, 1);
+    for (int i = 0; i < CACHE_MAX; i++) patch_free(s->cache[i].p);   /* includes cur/prev/pending */
+    free(s->pending_lib);
+    free(s->lib);
+    sem_destroy(&s->sem);
+    pthread_mutex_destroy(&s->mu);
+    free(s);
 }
 
 /* ── MIDI ────────────────────────────────────────────────────────────────── */
 
-static voice_t *alloc_voice(inst_t *s) {
-    int nv = (int)s->val[P_VOICES];
-    voice_t *best = NULL;
-    for (int i = 0; i < nv; i++)
-        if (s->voices[i].stage == ENV_OFF) return &s->voices[i];
-    for (int i = 0; i < nv; i++)     /* steal the oldest */
-        if (!best || s->voices[i].age < best->age) best = &s->voices[i];
-    return best;
+static void voice_kill(voice_t *v) {
+    if (v->stage != ENV_OFF) v->killing = 1;
 }
 
+static voice_t *alloc_voice(inst_t *s) {
+    int limit = (int)s->val[P_VOICES], active = 0;
+    voice_t *oldest = NULL;
+    for (int i = 0; i < MAX_VOICES; i++) {
+        voice_t *v = &s->voices[i];
+        if (v->stage == ENV_OFF || v->killing) continue;
+        active++;
+        if (!oldest || v->age < oldest->age) oldest = v;
+    }
+    if (active >= limit && oldest) voice_kill(oldest);   /* steal with a fade */
+    for (int i = 0; i < MAX_VOICES; i++)
+        if (s->voices[i].stage == ENV_OFF) return &s->voices[i];
+    voice_t *v = NULL;                                     /* all 32 busy fading */
+    for (int i = 0; i < MAX_VOICES; i++)
+        if (!v || s->voices[i].age < v->age) v = &s->voices[i];
+    return v;
+}
+
+static void note_off(inst_t *s, int note);
+
 static void note_on(inst_t *s, int note, int vel) {
+    const patch_t *p = s->cur;
+    if (!p || !p->n_zones) return;
+    int n = note + 12 * (int)s->val[P_OCTAVE];
+    if (n < 0 || n > 127) return;
+    const zone_t *z = patch_find_zone(p, n, vel);
+    if (!z) return;
+
+    note_off(s, note);                                     /* retrigger: release the old one */
     voice_t *v = alloc_voice(s);
     if (!v) return;
-    int n = note + 12 * (int)s->val[P_OCTAVE];
-    float va = s->val[P_VELAMP];
-    v->note  = note;
-    v->vel   = (1.0f - va) + va * (vel / 127.0f);
-    v->inc   = 440.0f * powf(2.0f, (n - 69) / 12.0f) / SR;
+
+    float va = s->val[P_VELAMP], vn = vel / 127.0f;
+    float g = ((1.0f - va) + va * vn * vn) * z->gain * p->gain_lin * (1.0f / 32768.0f);
+    if (z->ch == 1) {                                      /* constant power, unity at centre */
+        float th = (z->pan + 1.0f) * 0.78539816f;
+        v->gl = g * cosf(th) * 1.41421356f;
+        v->gr = g * sinf(th) * 1.41421356f;
+    } else {                                               /* balance */
+        v->gl = g * (z->pan > 0 ? 1.0f - z->pan : 1.0f);
+        v->gr = g * (z->pan < 0 ? 1.0f + z->pan : 1.0f);
+    }
+    v->pp = p;
+    v->z = z;
+    v->note = note;
+    v->ip = 0;
+    v->fr = 0.0f;
+    v->inc = powf(2.0f, ((float)(n - z->root) + z->tune_cents * 0.01f) / 12.0f) * (float)z->sr / SR;
+    v->looping = z->loop_mode != LOOP_NONE;
+    v->env = 0.0f;
+    v->kill = 1.0f;
+    v->killing = 0;
     v->stage = ENV_A;
-    v->age   = ++s->age_counter;
+    v->age = ++s->age_counter;
 }
 
 static void note_off(inst_t *s, int note) {
     for (int i = 0; i < MAX_VOICES; i++) {
         voice_t *v = &s->voices[i];
-        if (v->note == note && v->stage != ENV_OFF && v->stage != ENV_R) v->stage = ENV_R;
+        if (v->note == note && v->stage != ENV_OFF && v->stage != ENV_R) {
+            v->stage = ENV_R;
+            if (v->z && v->z->loop_mode == LOOP_SUSTAIN) v->looping = 0;   /* play the tail */
+        }
     }
+}
+
+static void all_release(inst_t *s) {
+    for (int i = 0; i < MAX_VOICES; i++)
+        if (s->voices[i].stage != ENV_OFF) note_off(s, s->voices[i].note);
 }
 
 static void on_midi(void *instance, const uint8_t *msg, int len, int source) {
@@ -366,16 +684,15 @@ static void on_midi(void *instance, const uint8_t *msg, int len, int source) {
         int bend = ((int)d2 << 7) | d1;
         s->bend_st = (bend - 8192) / 8192.0f * s->val[P_BEND];
     } else if (st == 0xB0 && (d1 == 120 || d1 == 123)) {
-        for (int i = 0; i < MAX_VOICES; i++)
-            if (s->voices[i].stage != ENV_OFF) s->voices[i].stage = ENV_R;
+        all_release(s);
     }
 }
 
 /* ── Parameters ──────────────────────────────────────────────────────────── */
 
 static void fire_trigger(inst_t *s, int p) {
-    /* Stage 4: favourites edit, library rescan. */
-    (void)s; (void)p;
+    if (p == P_RESCAN) request_rescan(s);
+    /* Favourites triggers: next step (favourites.json). */
 }
 
 static void set_one(inst_t *s, int p, const char *val) {
@@ -392,21 +709,28 @@ static void set_one(inst_t *s, int p, const char *val) {
         idx = match_opt(val, d->opts, d->nopts);
         if (idx < 0) idx = parse_index(val);
         if (idx >= 0 && idx < d->nopts) s->val[p] = (float)idx;
+        if (p == P_CACHE) __atomic_store_n(&s->cache_sel, (int)s->val[p], __ATOMIC_RELAXED);
         break;
     case PT_TIME:
         idx = match_opt(val, g_time_opts, N_TIMES);
         if (idx < 0) idx = parse_index(val);
         if (idx >= 0 && idx < N_TIMES) s->val[p] = (float)idx;
         break;
-    case PT_DYN: {
-        int n = dyn_count(s, p);
-        idx = -1;
-        for (int i = 0; i < n; i++) if (strcmp(val, dyn_name(s, p, i)) == 0) { idx = i; break; }
-        if (idx < 0) idx = parse_index(val);
-        if (idx >= 0 && idx < n) *dyn_cur(s, p) = idx;
-        /* Stage 4: synth change rebuilds the patch list; patch/fav change posts a load. */
+    case PT_DYN:
+        idx = dyn_find(s, p, val);
+        if (idx < 0) break;
+        if (p == P_SYNTH) {
+            if (!s->lib || idx >= s->lib->n_synths || idx == s->cur_synth) break;
+            s->cur_synth = idx;           /* the patch list follows; remembered patch per synth */
+            if ((int)s->val[P_LOADSYNTH]) request_load(s, 0);
+        } else if (p == P_PATCH) {
+            if (!cur_syn(s)) break;
+            s->synth_patch[s->cur_synth] = idx;
+            request_load(s, 0);
+        } else {
+            s->cur_fav = idx;             /* favourites: next step */
+        }
         break;
-    }
     case PT_TRIG:
         fire_trigger(s, p);
         break;
@@ -439,13 +763,17 @@ static void set_param(void *instance, const char *key, const char *val) {
 
     if (strcmp(key, "state") == 0) {
         char v[NAME_LEN + 8];
-        /* Synth before patch: the patch list depends on the synth. */
-        if (st_get(val, "synth", v, sizeof v)) set_one(s, P_SYNTH, v);
-        if (st_get(val, "patch", v, sizeof v)) set_one(s, P_PATCH, v);
+        /* Plain params first (the restored envelope wins over preset defaults),
+         * then synth before patch: the patch list depends on the synth. */
+        s->restoring = 1;
         for (int i = 0; i < P_COUNT; i++) {
             if (i == P_SYNTH || i == P_PATCH || i == P_FAV || PARAMS[i].type == PT_TRIG) continue;
             if (st_get(val, PARAMS[i].key, v, sizeof v)) set_one(s, i, v);
         }
+        if (st_get(val, "synth", v, sizeof v)) set_one(s, P_SYNTH, v);
+        if (st_get(val, "patch", v, sizeof v)) set_one(s, P_PATCH, v);
+        request_load(s, 1);               /* supersede any earlier request, no defaults */
+        s->restoring = 0;
         return;
     }
 
@@ -460,7 +788,7 @@ static int get_one(inst_t *s, int p, char *buf, int len) {
     case PT_INT:   return snprintf(buf, len, "%d", (int)s->val[p]);
     case PT_ENUM:  return snprintf(buf, len, "%s", d->opts[(int)s->val[p]]);
     case PT_TIME:  return snprintf(buf, len, "%s", g_time_opts[(int)s->val[p]]);
-    case PT_DYN:   return snprintf(buf, len, "%s", dyn_name(s, p, *dyn_cur(s, p)));
+    case PT_DYN:   return snprintf(buf, len, "%s", dyn_name(s, p, dyn_cur(s, p)));
     case PT_TRIG:  return snprintf(buf, len, "0");
     }
     return -1;
@@ -473,7 +801,7 @@ static int append(char *buf, int len, int n, const char *fmt, const char *a) {
 }
 
 static int append_opts(char *buf, int len, int n, const char *const *opts, int cnt) {
-    char esc[NAME_LEN * 2];
+    char esc[NAME_LEN * 2 + 8];
     n = append(buf, len, n, "%s", ",\"options\":[");
     for (int i = 0; i < cnt && n >= 0; i++) {
         json_esc(esc, sizeof esc, opts[i]);
@@ -485,7 +813,7 @@ static int append_opts(char *buf, int len, int n, const char *const *opts, int c
 static int build_chain_params(inst_t *s, char *buf, int len) {
     int n = append(buf, len, 0, "%s", "[");
     char tmp[160];
-    const char *dyn_opts[MAX_PATCHES];
+    const char *dyn_opts[LIB_MAX_PATCHES > LIB_MAX_SYNTHS ? LIB_MAX_PATCHES : LIB_MAX_SYNTHS];
 
     for (int p = 0; p < P_COUNT && n >= 0; p++) {
         const pdef_t *d = &PARAMS[p];
@@ -568,7 +896,7 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
 
     if (strcmp(key, "state") == 0) {
         int n = append(buf, buf_len, 0, "%s", "{");
-        char v[NAME_LEN + 8], esc[NAME_LEN * 2];
+        char v[NAME_LEN + 8], esc[NAME_LEN * 2 + 8];
         int first = 1;
         for (int p = 0; p < P_COUNT && n >= 0; p++) {
             if (p == P_FAV || PARAMS[p].type == PT_TRIG) continue;
@@ -586,6 +914,7 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
     return -1;   /* unknown keys MUST return -1 (":base" queries) */
 }
 
+
 /* ── Audio ───────────────────────────────────────────────────────────────── */
 
 /* One-pole coefficient that covers ~99% of the way in `ms`. */
@@ -594,38 +923,203 @@ static inline float env_coef(float ms) {
     return 1.0f - expf(-4.6f / (ms * 0.001f * SR));
 }
 
+/* 4-point, 3rd-order Hermite (x-form). */
+static inline float hermite(float xm1, float x0, float x1, float x2, float t) {
+    float c = (x1 - xm1) * 0.5f;
+    float v = x0 - x1;
+    float w = c + v;
+    float a = w + v + (x2 - x0) * 0.5f;
+    float b = w + a;
+    return ((a * t - b) * t + c) * t + x0;
+}
+
+/* Sample at frame idx, channel c. While looping, reads past the loop end wrap
+ * to the loop start, so interpolation is seamless across the seam. */
+static inline float fetch(const zone_t *z, int idx, int c, int looping) {
+    if (looping && idx >= z->loop_end) idx -= z->loop_end - z->loop_start;
+    if ((unsigned)idx >= (unsigned)z->frames) return 0.0f;
+    return (float)z->data[idx * z->ch + c];
+}
+
+static inline float interp(const zone_t *z, int ip, float fr, int c, int looping) {
+    return hermite(fetch(z, ip - 1, c, looping), fetch(z, ip, c, looping),
+                   fetch(z, ip + 1, c, looping), fetch(z, ip + 2, c, looping), fr);
+}
+
+/* One channel at the voice position, with the loop crossfade: over the last
+ * `xfade` frames before loop_end, fade towards the audio that precedes
+ * loop_start, which is where playback continues after the wrap. */
+static inline float read_ch(const zone_t *z, int ip, float fr, int c, int looping) {
+    float y = interp(z, ip, fr, c, looping);
+    if (looping && z->xfade > 0) {
+        int xs = z->loop_end - z->xfade;
+        if (ip >= xs) {
+            float t = ((float)(ip - xs) + fr) / (float)z->xfade;
+            float y2 = interp(z, ip - (z->loop_end - z->loop_start), fr, c, 0);
+            y += (y2 - y) * t;
+        }
+    }
+    return y;
+}
+
+/* Transparent below 0.8, soft knee to 1.0 above (keeps single notes clean). */
+static inline float softclip(float x) {
+    float a = fabsf(x);
+    if (a <= 0.8f) return x;
+    float y = 0.8f + 0.2f * tanhf((a - 0.8f) * 5.0f);
+    return x < 0 ? -y : y;
+}
+
+/* Preset defaults (Settings > Defaults = Preset) from the patch's <global>. */
+static void apply_preset_defaults(inst_t *s, const patch_t *p) {
+    if (p->amp_attack >= 0)  s->val[P_ATTACK]  = (float)time_idx_for_ms(p->amp_attack * 1000.0f);
+    if (p->amp_decay >= 0)   s->val[P_DECAY]   = (float)time_idx_for_ms(p->amp_decay * 1000.0f);
+    if (p->amp_sustain >= 0) s->val[P_SUSTAIN] = clampf(p->amp_sustain, 0, 1);
+    if (p->amp_release >= 0) s->val[P_RELEASE] = (float)time_idx_for_ms(p->amp_release * 1000.0f);
+    if (p->amp_veltrack >= 0) s->val[P_VELAMP] = clampf(p->amp_veltrack, 0, 1);
+    if (p->bend >= 0)        s->val[P_BEND]    = clampf((float)p->bend, 0, 12);
+}
+
+/* Find a synth/patch of the old index in the new one, by folder name. */
+static void remap_library(inst_t *s, const lib_t *old, const lib_t *nl) {
+    int keep[LIB_MAX_SYNTHS];
+    int cur = 0;
+    for (int j = 0; j < nl->n_synths; j++) {
+        keep[j] = 0;
+        if (!old) continue;
+        for (int i = 0; i < old->n_synths; i++) {
+            if (strcmp(old->synths[i].dir, nl->synths[j].dir)) continue;
+            int op = s->synth_patch[i];
+            if (op >= 0 && op < old->synths[i].n_patches)
+                for (int k = 0; k < nl->synths[j].n_patches; k++)
+                    if (!strcmp(nl->synths[j].patches[k].dir, old->synths[i].patches[op].dir)) { keep[j] = k; break; }
+            if (i == s->cur_synth) cur = j;
+            break;
+        }
+    }
+    for (int j = 0; j < LIB_MAX_SYNTHS; j++) s->synth_patch[j] = j < nl->n_synths ? keep[j] : 0;
+    s->cur_synth = cur;
+    s->last_req = (cur << 8) | s->synth_patch[cur];   /* same patch: no reload */
+}
+
+/* Audio thread: adopt a published patch or library, never blocking. */
+static void try_swap(inst_t *s) {
+    if (!__atomic_load_n(&s->has_pending, __ATOMIC_ACQUIRE)) return;
+    if (pthread_mutex_trylock(&s->mu) != 0) return;
+
+    if (s->pending_lib) {
+        int slot = -1;
+        for (int i = 0; i < N_RETIRED && slot < 0; i++) if (!s->retired[i]) slot = i;
+        if (slot >= 0) {
+            lib_t *old = s->lib;
+            remap_library(s, old, s->pending_lib);
+            __atomic_store_n(&s->lib, s->pending_lib, __ATOMIC_RELEASE);
+            s->pending_lib = NULL;
+            s->retired[slot] = old;
+            s->retired_t[slot] = 0;
+        }
+    }
+
+    patch_t *p = s->pending;
+    if (p) {
+        int apply = s->pending_apply && s->pending_gen == __atomic_load_n(&s->req_gen, __ATOMIC_ACQUIRE);
+        if (p == s->cur) {
+            s->pending = NULL;
+        } else if (!s->prev) {
+            for (int i = 0; i < MAX_VOICES; i++)          /* outgoing voices: 5 ms fade */
+                if (s->voices[i].stage != ENV_OFF && s->voices[i].pp == s->cur) voice_kill(&s->voices[i]);
+            __atomic_store_n(&s->prev, s->cur, __ATOMIC_RELEASE);
+            s->cur = p;
+            s->pending = NULL;
+        } else {
+            apply = 0;                                     /* wait for the previous swap's fade */
+        }
+        if (apply && p->n_zones) apply_preset_defaults(s, p);
+    }
+    __atomic_store_n(&s->has_pending, s->pending || s->pending_lib, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&s->mu);
+}
+
 static void render_block(void *instance, int16_t *out_lr, int frames) {
     inst_t *s = (inst_t *)instance;
     if (!s) { memset(out_lr, 0, (size_t)frames * 4); return; }
+    try_swap(s);
 
     float a_ms = g_time_ms[(int)s->val[P_ATTACK]];
     float a_inc = (a_ms < 0.05f) ? 1.0f : 1.0f / (a_ms * 0.001f * SR);
     float d_c = env_coef(g_time_ms[(int)s->val[P_DECAY]]);
     float r_c = env_coef(g_time_ms[(int)s->val[P_RELEASE]]);
     float sus = s->val[P_SUSTAIN];
-    float vol = s->val[P_VOLUME] * 0.25f;
+    float vol = s->val[P_VOLUME];
     float bend = powf(2.0f, s->bend_st / 12.0f);
+    const float k_step = 1.0f / (KILL_MS * 0.001f * SR);
 
-    for (int i = 0; i < frames; i++) {
-        float mix = 0.0f;
-        for (int k = 0; k < MAX_VOICES; k++) {
-            voice_t *v = &s->voices[k];
-            if (v->stage == ENV_OFF) continue;
+    float mixl[256], mixr[256];
+    if (frames > 256) frames = 256;
+    memset(mixl, 0, sizeof(float) * frames);
+    memset(mixr, 0, sizeof(float) * frames);
+
+    for (int k = 0; k < MAX_VOICES; k++) {
+        voice_t *v = &s->voices[k];
+        if (v->stage == ENV_OFF) continue;
+        const zone_t *z = v->z;
+        float inc = v->inc * bend;
+        int stereo = z->ch == 2;
+        for (int i = 0; i < frames; i++) {
             switch (v->stage) {
             case ENV_A: v->env += a_inc; if (v->env >= 1.0f) { v->env = 1.0f; v->stage = ENV_D; } break;
-            case ENV_D: v->env += d_c * (sus - v->env); if (fabsf(v->env - sus) < 1e-4f) { v->env = sus; v->stage = ENV_S; } break;
-            case ENV_S: v->env = sus; break;
-            case ENV_R: v->env -= r_c * v->env; if (v->env < 1e-4f) { v->env = 0.0f; v->stage = ENV_OFF; } break;
+            case ENV_D: v->env += d_c * (sus - v->env); if (fabsf(v->env - sus) < 1e-4f) v->stage = ENV_S; break;
+            case ENV_S: v->env += d_c * (sus - v->env); break;
+            case ENV_R: v->env -= r_c * v->env; if (v->env < 1e-4f) v->stage = ENV_OFF; break;
             }
-            v->phase += v->inc * bend;
-            if (v->phase >= 1.0f) v->phase -= 1.0f;
-            mix += sinf(6.2831853f * v->phase) * v->env * v->vel;
+            if (v->killing) { v->kill -= k_step; if (v->kill <= 0.0f) v->stage = ENV_OFF; }
+            if (v->stage == ENV_OFF) break;
+
+            float g = v->env * v->kill;
+            if (!v->looping) {                                 /* edge fade before the end */
+                int left = z->frames - 1 - v->ip;
+                if (left < EDGE_FADE) g *= (float)(left > 0 ? left : 0) * (1.0f / EDGE_FADE);
+            }
+            float l = read_ch(z, v->ip, v->fr, 0, v->looping);
+            float r = stereo ? read_ch(z, v->ip, v->fr, 1, v->looping) : l;
+            mixl[i] += l * g * v->gl;
+            mixr[i] += r * g * v->gr;
+
+            v->fr += inc;
+            int adv = (int)v->fr;
+            v->ip += adv;
+            v->fr -= (float)adv;
+            if (v->looping) {
+                int len = z->loop_end - z->loop_start;
+                while (v->ip >= z->loop_end) v->ip -= len;
+            } else if (v->ip >= z->frames - 1) {
+                v->stage = ENV_OFF;
+                break;
+            }
         }
-        mix = tanhf(mix * vol);
-        int16_t o = (int16_t)(mix * 32767.0f);
-        out_lr[i * 2] = o;
-        out_lr[i * 2 + 1] = o;
     }
+
+    for (int i = 0; i < frames; i++) {
+        out_lr[i * 2]     = (int16_t)(softclip(mixl[i] * vol) * 32767.0f);
+        out_lr[i * 2 + 1] = (int16_t)(softclip(mixr[i] * vol) * 32767.0f);
+    }
+
+    /* The outgoing patch is released once none of its voices remain. */
+    patch_t *pv = s->prev;
+    if (pv) {
+        int busy = 0;
+        for (int k = 0; k < MAX_VOICES && !busy; k++) busy = s->voices[k].stage != ENV_OFF && s->voices[k].pp == pv;
+        if (!busy) __atomic_store_n(&s->prev, NULL, __ATOMIC_RELEASE);
+    }
+}
+
+static int get_error(void *instance, char *buf, int len) {
+    inst_t *s = (inst_t *)instance;
+    if (!s || !buf || len <= 0) return 0;
+    if (s->lib && s->lib->error[0]) return snprintf(buf, len, "%s", s->lib->error);
+    const char *e = s->err[__atomic_load_n(&s->err_idx, __ATOMIC_ACQUIRE)];
+    if (e[0]) return snprintf(buf, len, "%s", e);
+    return 0;
 }
 
 /* ── Export ──────────────────────────────────────────────────────────────── */
@@ -640,7 +1134,7 @@ plugin_api_v2_t *move_plugin_init_v2(const host_api_v1_t *host) {
         .on_midi          = on_midi,
         .set_param        = set_param,
         .get_param        = get_param,
-        .get_error        = NULL,
+        .get_error        = get_error,
         .render_block     = render_block,
     };
     return &api;
