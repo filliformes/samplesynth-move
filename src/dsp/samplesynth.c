@@ -306,6 +306,9 @@ typedef struct {
     int      last_note;              /* glide source, -1 none */
     uint8_t  arp_log[64];            /* last arp notes (tests) */
     int      arp_nlog;
+    int      list_gen;               /* atomic: bumped whenever a Fav label changes */
+    unsigned ui_sig;                 /* lib / synth / fav labels the host last saw (audio thread) */
+    int      ui_hold;                /* blocks left reporting is_loading after the lists changed */
 
     /* Worker <-> audio */
     pthread_t       th;
@@ -434,6 +437,7 @@ static int patch_by_dir(const lib_synth_t *sy, const char *dir) {
 
 /* "01 Junos Polar Pads": slot, synth name, patch name (category dropped). */
 static void fav_relabel(inst_t *s, int i) {
+    __atomic_add_fetch(&s->list_gen, 1, __ATOMIC_RELAXED);
     if (!s->fav_syn[i][0]) { snprintf(s->fav_label[i], NAME_LEN, "%02d --", i + 1); return; }
     const lib_t *l = s->lib;
     int si = synth_by_dir(l, s->fav_syn[i]);
@@ -1245,6 +1249,16 @@ static const char *UI_HIERARCHY =
     LEVEL("Arp", K_ARP) "," LEVEL("Mod", K_MOD) "," LEVEL("Play", K_PLAY) "," LEVEL("Settings", K_SETTINGS)
     "}}";
 
+/* A patch request the worker has not finished, or a result not yet adopted. */
+static int load_busy(inst_t *s) {
+    return __atomic_load_n(&s->req_gen, __ATOMIC_ACQUIRE) != __atomic_load_n(&s->worker_gen, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&s->has_pending, __ATOMIC_ACQUIRE);
+}
+
+/* ~0.5 s: the host polls is_loading every 8 UI ticks (~190 ms), so a list
+ * change must stay visible for at least two polls to make a 1 -> 0 edge. */
+#define UI_HOLD  ((int)(0.5f * SR / 128.0f))
+
 static int get_param(void *instance, const char *key, char *buf, int buf_len) {
     inst_t *s = (inst_t *)instance;
     if (!s || !key || !buf || buf_len <= 0) return -1;
@@ -1252,11 +1266,16 @@ static int get_param(void *instance, const char *key, char *buf, int buf_len) {
     if (strcmp(key, "name") == 0) return snprintf(buf, buf_len, "SampleSynth");
 
     /* Read-only: "loading" until the latest patch request is playing (or failed). */
-    if (strcmp(key, "status") == 0) {
-        int busy = __atomic_load_n(&s->req_gen, __ATOMIC_ACQUIRE) != __atomic_load_n(&s->worker_gen, __ATOMIC_ACQUIRE)
-                || __atomic_load_n(&s->has_pending, __ATOMIC_ACQUIRE);
-        return snprintf(buf, buf_len, "%s", busy ? "loading" : "ready");
-    }
+    if (strcmp(key, "status") == 0)
+        return snprintf(buf, buf_len, "%s", load_busy(s) ? "loading" : "ready");
+
+    /* The host caches enum options and only re-reads chain_params on this
+     * key's 1 -> 0 edge. The Patch and Fav lists change under it (Synth turn,
+     * Fav edits, Rescan), so report "1" while a patch loads and for UI_HOLD
+     * blocks after any list change; a stale list would make the Patch knob
+     * send the old synth's names and the patch would never change. */
+    if (strcmp(key, "is_loading") == 0)
+        return snprintf(buf, buf_len, "%d", (load_busy(s) || __atomic_load_n(&s->ui_hold, __ATOMIC_RELAXED) > 0) ? 1 : 0);
 
     if (strcmp(key, "ui_hierarchy") == 0) {
         int n = (int)strlen(UI_HIERARCHY);
@@ -1445,6 +1464,13 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
     inst_t *s = (inst_t *)instance;
     if (!s) { memset(out_lr, 0, (size_t)frames * 4); return; }
     try_swap(s);
+    {   /* option lists the host must re-read: see get_param("is_loading") */
+        unsigned sig = (unsigned)(uintptr_t)s->lib * 2654435761u
+                     ^ (unsigned)s->cur_synth * 40503u
+                     ^ (unsigned)__atomic_load_n(&s->list_gen, __ATOMIC_RELAXED) * 97u;
+        if (sig != s->ui_sig) { s->ui_sig = sig; __atomic_store_n(&s->ui_hold, UI_HOLD, __ATOMIC_RELAXED); }
+        else if (s->ui_hold > 0) __atomic_store_n(&s->ui_hold, s->ui_hold - 1, __ATOMIC_RELAXED);
+    }
 
     float a_ms = s->val[P_ATTACK] * 1000.0f;
     float a_inc = (a_ms < 0.05f) ? 1.0f : 1.0f / (a_ms * 0.001f * SR);

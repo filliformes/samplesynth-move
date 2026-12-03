@@ -41,6 +41,7 @@ Source library on the desktop: `D:\0. SAMPLES && BANQUES DE SONS\SAMPLES FROM MA
 ## Hard rules
 - `api_version: 2`, `component_type: "sound_generator"` at the module.json root **and** inside `capabilities`.
 - Serve `get_param("ui_hierarchy")` and a **dynamic** `get_param("chain_params")`: the Synth/Patch/Fav enums change at runtime. Keep the static module.json in sync for the fixed params.
+- The host caches enum options and re-reads chain_params only on the `is_loading` 1 → 0 edge (polled ~every 190 ms). `is_loading` is "1" while a patch loads and for `UI_HOLD` (~0.5 s) after any Synth / Fav-label / library change; without it the Patch knob keeps sending the previous synth's list and the patch never changes.
 - Root level `knobs` mirror the Patch page. Sub-level `params` are string arrays, and each sub-level has a `name`.
 - `get_param` returns **-1** for unknown keys. Enums return option strings, and `set_param` accepts the string or a numeric index. Direct keys return raw values (no units).
 - Trigger params (Add Fav, Fav Up/Down/Remove, Rescan) are `"access":"write"` momentary triggers (Schwung ≥1.0), handled in `fire_trigger()`.

@@ -241,9 +241,24 @@ static void test_engine(void) {
     midi(s, 0x80, 100, 0);
     render(s, 100, NULL, NULL);
 
+    /* is_loading: "1" while a patch loads, "0" once it plays and the host has
+     * had time to re-read the lists (its 1 -> 0 edge re-reads chain_params). */
+    render(s, UI_HOLD + 2, NULL, NULL);
+    api->get_param(s, "is_loading", big, sizeof big); assert(!strcmp(big, "0"));
+
     /* Patch change: sustain loop keeps sounding while held, then plays its tail. */
     api->set_param(s, "patch", "Pad - Loop");
+    api->get_param(s, "is_loading", big, sizeof big); assert(!strcmp(big, "1"));
     wait_patch(s, "Pad - Loop");
+    render(s, UI_HOLD + 2, NULL, NULL);
+    api->get_param(s, "is_loading", big, sizeof big); assert(!strcmp(big, "0"));
+    in->cur_synth = 1 - in->cur_synth;                   /* a Synth change (one-synth test library) */
+    render(s, 1, NULL, NULL);
+    in->cur_synth = 1 - in->cur_synth;
+    render(s, 1, NULL, NULL);
+    api->get_param(s, "is_loading", big, sizeof big); assert(!strcmp(big, "1"));
+    render(s, UI_HOLD + 2, NULL, NULL);
+    api->get_param(s, "is_loading", big, sizeof big); assert(!strcmp(big, "0"));
     api->get_param(s, "vel_amp", big, sizeof big); assert(atof(big) < 0.01);
     midi(s, 0x90, 60, 100);
     render(s, 690, NULL, NULL);                          /* 2 s, file is 0.25 s */
@@ -668,7 +683,12 @@ static void test_play(void) {
     /* Favourites: add, label, load, reorder, remove; the file outlives the instance. */
     api->set_param(s, "patch", "Keys - Sine");
     wait_patch(s, "Keys - Sine");
-    api->set_param(s, "add_fav", "1");
+    render(s, UI_HOLD + 2, NULL, NULL);
+    api->set_param(s, "add_fav", "1");                   /* Fav labels changed: host must re-read */
+    render(s, 1, NULL, NULL);
+    api->get_param(s, "is_loading", big, sizeof big); assert(!strcmp(big, "1"));
+    render(s, UI_HOLD + 2, NULL, NULL);
+    api->get_param(s, "is_loading", big, sizeof big); assert(!strcmp(big, "0"));
     api->set_param(s, "patch", "Pad - Loop");
     wait_patch(s, "Pad - Loop");
     api->set_param(s, "add_fav", "1");
