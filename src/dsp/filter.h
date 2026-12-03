@@ -74,77 +74,78 @@ typedef struct {
     float pre;           /* input stage (mixer / input OTA) clip level, circuit units; 0 = the core saturates itself */
     float knee;          /* level where the circuit saturates (0 = 1): sets the Drive range and makeup */
     float trim;          /* level match against Off (tests/harness.c) */
+    float cost;          /* Move CPU, us per channel per 128-frame block, filter only (tests/device_test.c) */
 } fmode_t;
 
 #define CLEAN(n, o, k1_) { .name = n, .eng = FE_SVF, .out = o, .nl = NL_TANH, .in = 0.5f, .k0 = 2.0f, .k1 = k1_, \
-                       .a = 0.25f, .rail = 8.0f, .fmax = 20000, .pre = 1.0f, .trim = 1.0f }
-#define LADDER(n, o, nl_, k1_, kd_, c_, beta_, fl_, fmax_, in_, pre_, trim_) \
+                       .a = 0.25f, .rail = 8.0f, .fmax = 20000, .pre = 1.0f, .trim = 1.0f, .cost = 15.0f }
+#define LADDER(n, o, nl_, k1_, kd_, c_, beta_, fl_, fmax_, in_, pre_, trim_, cost_) \
                      { .name = n, .eng = FE_LAD, .out = o, .nl = nl_, .os = 1, .fl = fl_, .in = in_, .k1 = k1_, \
-                       .kd = kd_, .c = c_, .beta = beta_, .fmax = fmax_, .pre = pre_, .trim = trim_ }
+                       .kd = kd_, .c = c_, .beta = beta_, .fmax = fmax_, .pre = pre_, .trim = trim_, .cost = cost_ }
 
 /* Display order: utility, ladders, OTA cascades, state-variables, diode, Sallen-Key, specials. */
 static const fmode_t FMODES[] = {
-    { .name = "Off", .eng = FE_OFF, .in = 1.0f, .trim = 1.0f },
-    { .name = "LP 6",  .eng = FE_OP, .out = FO_LP, .nl = NL_TANH, .in = 0.5f, .a = 0.25f, .fmax = 20000, .pre = 1.0f, .trim = 1.0f },
+    { .name = "Off", .eng = FE_OFF, .in = 1.0f, .cost = 0.0f, .trim = 1.0f },
+    { .name = "LP 6",  .eng = FE_OP, .out = FO_LP, .nl = NL_TANH, .in = 0.5f, .a = 0.25f, .fmax = 20000, .pre = 1.0f, .cost = 11.0f, .trim = 1.0f },
     CLEAN("LP 12", FO_LP, 0.06f),
     { .name = "LP 24", .eng = FE_SVF24, .out = FO_LP, .nl = NL_TANH, .in = 0.5f, .k1 = 0.05f, .a = 0.25f, .rail = 8.0f,
-      .fmax = 20000, .pre = 1.0f, .trim = 1.0f },
-    { .name = "HP 6",  .eng = FE_OP, .out = FO_HP, .nl = NL_TANH, .in = 0.5f, .a = 0.25f, .fmax = 20000, .pre = 1.0f, .trim = 1.0f },
+      .fmax = 20000, .pre = 1.0f, .cost = 20.0f, .trim = 1.0f },
+    { .name = "HP 6",  .eng = FE_OP, .out = FO_HP, .nl = NL_TANH, .in = 0.5f, .a = 0.25f, .fmax = 20000, .pre = 1.0f, .cost = 11.0f, .trim = 1.0f },
     CLEAN("HP 12", FO_HP, 0.06f),
     CLEAN("BPF 12", FO_BP, 0.06f),
     CLEAN("Notch", FO_NOTCH, 0.06f),
     CLEAN("Peak", FO_PEAK, 0.15f),
     /* Transistor ladder (Minimoog, Micromoog, ARP 4012) and its pole-mix taps (Xpander style,
      * whose input VCA clips before the taps). */
-    LADDER("Moog",       FO_LP,  NL_BJT,  4.4f, 0,    0, 0,     0, 20000, 0.6f, 0,    1.0f),
-    LADDER("Ladder 2P",  FO_LP2, NL_BJT,  4.4f, 0,    0, 0,     0, 20000, 0.6f, 1.5f, 1.0f),
-    LADDER("Ladder HP",  FO_HP,  NL_BJT,  4.2f, 0,    0, 0,     0, 20000, 0.6f, 1.5f, 1.0f),
-    LADDER("Ladder BPF", FO_BP,  NL_BJT,  4.0f, 0,    0, 0,     0, 20000, 0.6f, 1.5f, 0.5f),
+    LADDER("Moog",       FO_LP,  NL_BJT,  4.4f, 0,    0, 0,     0, 20000, 0.6f, 0,    1.0f, 37.0f),
+    LADDER("Ladder 2P",  FO_LP2, NL_BJT,  4.4f, 0,    0, 0,     0, 20000, 0.6f, 1.5f, 1.0f, 38.0f),
+    LADDER("Ladder HP",  FO_HP,  NL_BJT,  4.2f, 0,    0, 0,     0, 20000, 0.6f, 1.5f, 1.0f, 38.0f),
+    LADDER("Ladder BPF", FO_BP,  NL_BJT,  4.0f, 0,    0, 0,     0, 20000, 0.6f, 1.5f, 0.5f, 38.0f),
     /* OTA ladders: Prophet-5 Rev 1/2 (SSM2040), OB-Xa 24 dB / Prophet Rev 3 (CEM3320),
      * Chroma Polaris (CEM3372, passband kept), Voyetra-8 (SSM2044), ARP 4072/4075. */
-    LADDER("Prophet",    FO_LP,  NL_TANH, 4.4f, 0,    0, 0,     0, 20000, 0.7f, 1.0f, 1.0f),
-    LADDER("OB-Xa",      FO_LP,  NL_ASYM, 4.8f, 0.5f, 0, 0.12f, FL_DC, 20000, 0.7f, 1.0f, 1.0f),
-    LADDER("Polaris",    FO_LP,  NL_TANH, 4.6f, 0.6f, 1, 0,     0, 20000, 0.7f, 1.0f, 1.0f),
-    LADDER("Voyetra",    FO_LP,  NL_BJT,  4.8f, 0.7f, 0, 0,     FL_RTAPER, 20000, 1.2f, 0, 1.0f),
-    LADDER("ARP",        FO_LP,  NL_TANH, 4.3f, 0,    0, 0,     0, 12000, 0.7f, 1.0f, 1.0f),
+    LADDER("Prophet",    FO_LP,  NL_TANH, 4.4f, 0,    0, 0,     0, 20000, 0.7f, 1.0f, 1.0f, 45.0f),
+    LADDER("OB-Xa",      FO_LP,  NL_ASYM, 4.8f, 0.5f, 0, 0.12f, FL_DC, 20000, 0.7f, 1.0f, 1.0f, 47.6f),
+    LADDER("Polaris",    FO_LP,  NL_TANH, 4.6f, 0.6f, 1, 0,     0, 20000, 0.7f, 1.0f, 1.0f, 45.0f),
+    LADDER("Voyetra",    FO_LP,  NL_BJT,  4.8f, 0.7f, 0, 0,     FL_RTAPER, 20000, 1.2f, 0, 1.0f, 37.0f),
+    LADDER("ARP",        FO_LP,  NL_TANH, 4.3f, 0,    0, 0,     0, 12000, 0.7f, 1.0f, 1.0f, 45.0f),
     /* Roland IR3109: Juno-60 / Jupiter-8 (compensated), System-100M (not). */
     { .name = "Juno", .eng = FE_IR, .out = FO_LP, .in = 0.6f, .k1 = 4.6f, .a = 0.6f, .kd = 1.0f, .c = 1.0f,
-      .fmax = 20000, .pre = 1.0f, .trim = 1.0f },
+      .fmax = 20000, .pre = 1.0f, .cost = 12.3f, .trim = 1.0f },
     { .name = "100M", .eng = FE_IR, .out = FO_LP, .in = 0.6f, .k1 = 4.5f, .a = 0.6f, .kd = 1.0f, .c = 0.0f,
-      .fmax = 20000, .pre = 1.0f, .trim = 1.0f },
+      .fmax = 20000, .pre = 1.0f, .cost = 12.3f, .trim = 1.0f },
     /* Nonlinear state-variables. */
     { .name = "SEM", .eng = FE_SVF, .out = FO_LP, .nl = NL_TANH, .in = 0.6f, .k0 = 2.2f, .k1 = 0.0f, .a = 0.5f,
-      .kd = 0.35f, .rail = 8.0f, .fmax = 20000, .pre = 1.0f, .trim = 1.0f },
+      .kd = 0.35f, .rail = 8.0f, .fmax = 20000, .pre = 1.0f, .cost = 15.0f, .trim = 1.0f },
     { .name = "OB", .eng = FE_SVF, .out = FO_LP, .nl = NL_ASYM, .fl = FL_DC, .in = 0.6f, .k0 = 2.0f, .k1 = -0.04f,
-      .a = 0.6f, .beta = 0.12f, .rail = 0.8f, .fmax = 20000, .pre = 1.0f, .trim = 1.0f },
+      .a = 0.6f, .beta = 0.12f, .rail = 0.8f, .fmax = 20000, .pre = 1.0f, .cost = 16.0f, .trim = 1.0f },
     { .name = "Wasp", .eng = FE_SVF, .out = FO_LP, .nl = NL_TANH, .os = 1, .fl = FL_DC | FL_INHP, .in = 0.8f,
       .k0 = 2.0f, .k1 = -0.05f, .a = 0.8f, .kd = 0.3f, .rail = 3.0f, .sumR = 1.5f, .sumB = 0.22f,
-      .fmax = 20000, .pre = 1.2f, .trim = 1.0f },
+      .fmax = 20000, .pre = 1.2f, .cost = 50.5f, .trim = 1.0f },
     { .name = "Polivoks", .eng = FE_SVF, .out = FO_LP, .nl = NL_SLEW, .os = 1, .in = 0.8f, .k0 = 2.0f, .k1 = -0.1f,
-      .a = 2.5f, .rail = 1.2f, .fmax = 20000, .trim = 1.0f },
+      .a = 2.5f, .rail = 1.2f, .fmax = 20000, .cost = 25.9f, .trim = 1.0f },
     /* Diode ladders. */
     { .name = "TB-303", .eng = FE_DIODE, .var = V_303, .out = FO_LP, .os = 1, .in = 1.0f, .k1 = 16.0f,
-      .fmax = 20000, .trim = 1.55f },
+      .fmax = 20000, .cost = 66.5f, .trim = 1.55f },
     { .name = "303 DF", .eng = FE_DIODE, .var = V_DF, .out = FO_LP, .os = 1, .in = 1.0f, .k1 = 22.0f,
-      .fmax = 20000, .trim = 1.55f },
+      .fmax = 20000, .cost = 67.0f, .trim = 1.55f },
     { .name = "VCS3", .eng = FE_DIODE, .var = V_VCS3, .out = FO_LP, .os = 1, .in = 0.8f, .k1 = 10.0f,
-      .fmax = 20000, .trim = 1.4f },
+      .fmax = 20000, .cost = 57.6f, .trim = 1.4f },
     /* Sallen-Key. */
     { .name = "Steiner", .eng = FE_SK, .out = FO_LP, .os = 1, .in = 0.8f, .k1 = 3.45f, .a = 1.0f, .kd = 0.8f,
-      .sumR = 1.2f, .sumB = 1.2f, .fmax = 20000, .trim = 1.0f },
+      .sumR = 1.2f, .sumB = 1.2f, .fmax = 20000, .cost = 26.1f, .trim = 1.0f },
     { .name = "MS-20", .eng = FE_SK, .out = FO_LP, .os = 1, .fl = FL_DC, .in = 0.8f, .k1 = 1.73f, .a = 3.0f,
-      .sumR = 1.0f, .sumB = 0.8f, .fmax = 20000, .trim = 1.0f },
+      .sumR = 1.0f, .sumB = 0.8f, .fmax = 20000, .cost = 23.5f, .trim = 1.0f },
     { .name = "MS-20 OTA", .eng = FE_K35, .out = FO_LP, .os = 1, .in = 0.6f, .k1 = 2.2f, .sumR = 1.0f,
-      .fmax = 20000, .pre = 1.0f, .trim = 1.0f },
+      .fmax = 20000, .pre = 1.0f, .cost = 30.8f, .trim = 1.0f },
     { .name = "MS-20 HP", .eng = FE_K35HP, .out = FO_HP, .os = 1, .in = 0.6f, .k1 = 2.75f, .sumR = 1.0f,
-      .fmax = 20000, .pre = 1.0f, .trim = 1.0f },
+      .fmax = 20000, .pre = 1.0f, .cost = 28.0f, .trim = 1.0f },
     /* Specials. */
     { .name = "Sherman", .eng = FE_SHER, .out = FO_LP, .nl = NL_TANH, .os = 1, .in = 0.7f, .k0 = 2.0f, .k1 = 0.04f,
-      .a = 0.3f, .rail = 4.0f, .sumR = 1.5f, .fmax = 20000, .trim = 1.0f },
-    { .name = "LPG", .eng = FE_LPG, .out = FO_LP, .in = 0.5f, .fmax = 20000, .knee = 1.5f, .trim = 1.0f },
-    { .name = "BBD Comb+", .eng = FE_BBD, .in = 0.6f, .c = +1.0f, .fmax = 20000, .trim = 1.0f },
-    { .name = "BBD Comb-", .eng = FE_BBD, .in = 0.6f, .c = -1.0f, .fmax = 20000, .trim = 1.0f },
-    { .name = "Resonator", .eng = FE_RES, .out = FO_BP, .in = 0.5f, .fmax = 20000, .trim = 1.0f },
+      .a = 0.3f, .rail = 4.0f, .sumR = 1.5f, .fmax = 20000, .cost = 79.3f, .trim = 1.0f },
+    { .name = "LPG", .eng = FE_LPG, .out = FO_LP, .in = 0.5f, .fmax = 20000, .knee = 1.5f, .cost = 4.9f, .trim = 1.0f },
+    { .name = "BBD Comb+", .eng = FE_BBD, .in = 0.6f, .c = +1.0f, .fmax = 20000, .cost = 6.6f, .trim = 1.0f },
+    { .name = "BBD Comb-", .eng = FE_BBD, .in = 0.6f, .c = -1.0f, .fmax = 20000, .cost = 6.6f, .trim = 1.0f },
+    { .name = "Resonator", .eng = FE_RES, .out = FO_BP, .in = 0.5f, .fmax = 20000, .cost = 4.9f, .trim = 1.0f },
 };
 #define N_FMODES ((int)(sizeof FMODES / sizeof FMODES[0]))
 

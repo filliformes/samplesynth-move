@@ -563,6 +563,38 @@ static void test_filter(void) {
     for (int k = 0; k < MAX_VOICES; k++) alive += in->voices[k].stage != ENV_OFF;
     printf("LPG held peak %d, 87 ms after release %d, voices left after 4 s: %d\n", lpg_on, lpg_tail, alive);
     assert(lpg_on > 2000 && lpg_tail > 0 && !alive);
+
+    /* CPU voice cap: 32 held notes fit on LP 12; switching to Sherman sheds the
+     * oldest voices down to the budget, and new notes keep it there. */
+    api->set_param(s, "voices", "32");
+    api->set_param(s, "flt_mode", "LP 12");
+    render(s, 4, NULL, NULL);
+    for (int k = 0; k < 32; k++) midi(s, 0x90, 40 + k, 100);
+    render(s, 4, NULL, NULL);
+    int held[2] = { 0, 0 };
+    float load = 0;
+    for (int k = 0; k < MAX_VOICES; k++) {
+        voice_t *v = &in->voices[k];
+        if (v->stage == ENV_OFF || v->killing) continue;
+        held[0]++;
+        load += CPU_VOICE_US + v->z->ch * FMODES[in->fmode_cur].cost;
+    }
+    api->set_param(s, "flt_mode", "Sherman");
+    render(s, 4, NULL, NULL);
+    for (int k = 0; k < 4; k++) midi(s, 0x90, 80 + k, 100);
+    render(s, 4, NULL, NULL);
+    float load2 = 0;
+    for (int k = 0; k < MAX_VOICES; k++) {
+        voice_t *v = &in->voices[k];
+        if (v->stage == ENV_OFF || v->killing) continue;
+        held[1]++;
+        load2 += CPU_VOICE_US + v->z->ch * FMODES[in->fmode_cur].cost;
+    }
+    printf("CPU cap: LP 12 holds %d voices (%.0f us), Sherman %d (%.0f us, budget %.0f)\n",
+           held[0], load, held[1], load2, CPU_BUDGET_US);
+    assert(load <= CPU_BUDGET_US && load2 <= CPU_BUDGET_US);
+    assert(held[0] > held[1] && held[1] >= 6);
+    midi(s, 0xB0, 123, 0);
     api->destroy_instance(s);
     printf("filter OK\n");
 }

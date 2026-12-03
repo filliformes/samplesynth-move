@@ -597,16 +597,44 @@ static void voice_kill(voice_t *v) {
     if (v->stage != ENV_OFF) v->killing = 1;
 }
 
-static voice_t *alloc_voice(inst_t *s) {
-    int limit = (int)s->val[P_VOICES], active = 0;
-    voice_t *oldest = NULL;
-    for (int i = 0; i < MAX_VOICES; i++) {
-        voice_t *v = &s->voices[i];
-        if (v->stage == ENV_OFF || v->killing) continue;
-        active++;
-        if (!oldest || v->age < oldest->age) oldest = v;
+/* CPU voice cap: each voice costs its sample read plus its filter per channel
+ * (measured on the Move, filter.h cost). The heavy circuit models steal the
+ * oldest voice before the synth's share of the block is used up. */
+#define CPU_VOICE_US   13.5f     /* sample read + envelope, per voice per 128-frame block */
+#define CPU_BUDGET_US  1300.0f   /* the synth's share of the 2902 us block */
+
+static float mode_cost(const inst_t *s) {
+    int fm = (int)s->val[P_FMODE];
+    if (fm < 0 || fm >= N_FMODES) fm = s->fmode_cur;
+    float c = FMODES[fm].cost;
+    if (s->fxf > 0 && FMODES[s->fmode_old].cost > c) c = FMODES[s->fmode_old].cost;
+    return c;
+}
+
+static float voice_cost(float mc, int nch) { return CPU_VOICE_US + (float)nch * mc; }
+
+/* Fade out the oldest voices until the held ones fit the budget plus `need`
+ * (and fewer than `limit` remain when one is about to be added). */
+static void cpu_cap(inst_t *s, float need, int limit) {
+    float mc = mode_cost(s);
+    for (;;) {
+        int active = 0;
+        float load = 0.0f;
+        voice_t *oldest = NULL;
+        for (int i = 0; i < MAX_VOICES; i++) {
+            voice_t *v = &s->voices[i];
+            if (v->stage == ENV_OFF || v->killing) continue;
+            active++;
+            load += voice_cost(mc, v->z->ch);
+            if (!oldest || v->age < oldest->age) oldest = v;
+        }
+        if (!oldest || (active < limit && load + need <= CPU_BUDGET_US)) return;
+        voice_kill(oldest);                                /* steal with a fade */
     }
-    if (active >= limit && oldest) voice_kill(oldest);   /* steal with a fade */
+}
+
+static voice_t *alloc_voice(inst_t *s, int nch) {
+    cpu_cap(s, voice_cost(mode_cost(s), nch), (int)s->val[P_VOICES]);
     for (int i = 0; i < MAX_VOICES; i++)
         if (s->voices[i].stage == ENV_OFF) return &s->voices[i];
     voice_t *v = NULL;                                     /* all 32 busy fading */
@@ -626,7 +654,7 @@ static void note_on(inst_t *s, int note, int vel) {
     if (!z) return;
 
     note_off(s, note);                                     /* retrigger: release the old one */
-    voice_t *v = alloc_voice(s);
+    voice_t *v = alloc_voice(s, z->ch);
     if (!v) return;
 
     float va = s->val[P_VELAMP], vn = vel / 127.0f;
@@ -1105,6 +1133,7 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
         for (int k = 0; k < MAX_VOICES; k++)
             for (int c = 0; c < 2; c++) flt_reset(&s->voices[k].fs[s->fslot][c], FMODES[fm].eng == FE_BBD);
     }
+    if (s->fxf == FXF_LEN) cpu_cap(s, 0.0f, MAX_VOICES + 1);   /* a heavier mode sheds voices */
     const fmode_t *mc = &FMODES[s->fmode_cur], *mo = &FMODES[s->fmode_old];
     int slot = s->fslot, xfading = s->fxf > 0;
     float base_oct = LOG2_20 + s->val[P_CUTOFF] * LOG2_1000;
