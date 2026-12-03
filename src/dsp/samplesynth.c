@@ -1011,11 +1011,15 @@ static void set_one(inst_t *s, int p, const char *val) {
 static int st_get(const char *j, const char *k, char *out, int n) {
     char q[72];
     int ql = snprintf(q, sizeof q, "\"%s\"", k);
-    const char *p = strstr(j, q);
-    if (!p) return 0;
-    p += ql;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    if (*p++ != ':') return 0;
+    const char *p = j;
+    for (;;) {                        /* skip matches that are values (a patch named like a key) */
+        p = strstr(p, q);
+        if (!p) return 0;
+        p += ql;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+        if (*p == ':') break;
+    }
+    p++;
     while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
     if (*p++ != '"') return 0;
     int i = 0;
@@ -1441,7 +1445,10 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
             switch (v->stage) {
             case ENV_A: v->env += a_inc; if (v->env >= 1.0f) { v->env = 1.0f; v->stage = ENV_D; } break;
             case ENV_D: v->env += d_c * (sus - v->env); if (fabsf(v->env - sus) < 1e-4f) v->stage = ENV_S; break;
-            case ENV_S: v->env += d_c * (sus - v->env); break;
+            case ENV_S:                                        /* Sustain 0: the held note is silent, end it (no denormal tail) */
+                v->env += d_c * (sus - v->env);
+                if (sus < 1e-4f && v->env < 1e-4f && !((lpg_c || lpg_o) && v->vac > 2e-3f)) v->stage = ENV_OFF;
+                break;
             case ENV_R:                                        /* an LPG voice lives until its vactrol is dark */
                 v->env -= r_c * v->env;
                 if (v->env < 1e-4f && !((lpg_c || lpg_o) && v->vac > 2e-3f)) v->stage = ENV_OFF;

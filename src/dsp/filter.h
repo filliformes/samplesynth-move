@@ -695,6 +695,7 @@ static inline float flt_tick(const fmode_t *m, fstate_t *s, const fcoef_t *c, fl
     x *= c->D;
     float y;
     if (m->os) {
+        x += FLT_DENORM;                                      /* keeps the allpass states out of denormals on silence */
         float e0 = flt_ap4(s->os + 0, x, HB_A);               /* upsample: even = path A, odd = path B */
         float e1 = flt_ap4(s->os + 8, x, HB_B);
         float y0 = flt_core(m, s, c, e0);

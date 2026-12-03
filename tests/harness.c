@@ -342,6 +342,27 @@ static void test_engine(void) {
     if (strcmp(st, st2)) { printf("%s\n%s\n", st, st2); assert(0); }
     api->destroy_instance(s2);
 
+    /* The host autosaves pretty-printed JSON ("key": "value", one per line),
+     * and a value that looks like a key must not shadow the real key. */
+    {
+        char pretty[12288], *o = pretty;
+        o += sprintf(o, "{\n  \"note\": \"drive\",");
+        for (const char *p = st + 1; *p && o < pretty + sizeof pretty - 8; p++) {
+            if (p[0] == '"' && p[1] == ':' && p[2] == '"') { o += sprintf(o, "\": \""); p += 2; }
+            else if (p[0] == ',' && p[1] == '"') o += sprintf(o, ",\n  ");
+            else *o++ = *p;
+        }
+        *o = 0;
+        void *s3 = api->create_instance(".", "");
+        api->set_param(s3, "state", pretty);
+        wait_patch(s3, "Pad - Loop");
+        render(s3, 20, NULL, NULL);
+        char st3[8192];
+        api->get_param(s3, "state", st3, sizeof st3);
+        if (strcmp(st, st3)) { printf("%s\n%s\n", st, st3); assert(0); }
+        api->destroy_instance(s3);
+    }
+
     /* Cache: Off keeps only what is playing; patches reload from disk. */
     api->set_param(s, "cache", "Off");
     api->set_param(s, "patch", "Keys - Sine");
