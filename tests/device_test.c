@@ -188,6 +188,44 @@ int main(int argc, char **argv) {
         render(60, NULL, NULL);
     }
 
+    /* Filter envelope and HP filter: their cost on top of LP 12, 16 voices. */
+    struct { const char *hp_mode, *hp_cut, *env; } fx[] = {
+        { "Off", "0", "0" }, { "Off", "0", "0.5" },
+        { "HP 6", "0.3", "0" }, { "HP 12", "0.3", "0" }, { "Ladder HP", "0.3", "0" }, { "MS-20 HP", "0.3", "0" },
+        { "HP 12", "0.3", "0.5" }, { "MS-20 HP", "0.3", "0.5" },
+    };
+    api->set_param(inst, "voices", "16");
+    api->set_param(inst, "flt_mode", "LP 12");
+    api->set_param(inst, "at_vibrato", "0.5");             /* pressure path on too */
+    printf("\nLP 12, 16 held voices: HP mode / Env Amount, avg / max render_block (us):\n");
+    for (int m = 0; m < (int)(sizeof fx / sizeof fx[0]); m++) {
+        api->set_param(inst, "hp_mode", fx[m].hp_mode);
+        api->set_param(inst, "hp_cutoff", fx[m].hp_cut);
+        api->set_param(inst, "flt_env", fx[m].env);
+        for (int k = 0; k < 16; k++) midi(0x90, 36 + k * 3, 100);
+        midi(0xD0, 100, 0);
+        render(20, NULL, NULL);
+        max_us = 0; sum_us = 0; n_blocks = 0;
+        render(345, NULL, NULL);
+        printf("  %-10s env %-4s %6.0f / %6.0f\n", fx[m].hp_mode, fx[m].env, sum_us / n_blocks, max_us);
+        midi(0xB0, 123, 0);
+        midi(0xD0, 0, 0);
+        render(60, NULL, NULL);
+    }
+
+    /* Worst case under the cap: Sherman + MS-20 HP + envelope, 32 voices asked. */
+    api->set_param(inst, "voices", "32");
+    api->set_param(inst, "flt_mode", "Sherman");
+    api->set_param(inst, "hp_mode", "MS-20 HP");
+    api->set_param(inst, "flt_env", "0.5");
+    for (int k = 0; k < 32; k++) midi(0x90, 30 + k * 2, 100);
+    render(20, NULL, NULL);
+    max_us = 0; sum_us = 0; n_blocks = 0;
+    render(345, NULL, NULL);
+    printf("  Sherman + MS-20 HP + env, 32 asked: %6.0f / %6.0f\n", sum_us / n_blocks, max_us);
+    midi(0xB0, 123, 0);
+    render(60, NULL, NULL);
+
     api->destroy_instance(inst);
     printf("\n%d patches, %d problem(s), slowest load %.0f ms\n", patches, fails, worst_load * 1e3);
     return fails ? 2 : 0;

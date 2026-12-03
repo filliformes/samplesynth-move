@@ -7,6 +7,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+static float t_comb[FLT_COMB_LEN];      /* BBD line for the stack filters in test_filter */
+
 static char big[131072];
 
 /* ── Synthetic library ───────────────────────────────────────────────────── */
@@ -414,6 +416,103 @@ static void keys(void *s, int on, const int *k, int n) {
     for (int i = 0; i < n; i++) midi(s, on ? 0x90 : 0x80, k[i], on ? 100 : 0);
 }
 
+/* ── Filters / Envelopes / Mod pages: HP filter, filter envelope, pressure ─ */
+
+static int peak_of(void *s, int blocks) { int pl = 0; render(s, blocks, &pl, NULL); return pl; }
+
+static void all_off(void *s) { midi(s, 0xB0, 123, 0); render(s, 200, NULL, NULL); }
+
+static void test_shape(void) {
+    setenv("SAMPLESYNTH_ROOT", ROOT, 1);
+    void *s = api->create_instance(".", "");
+    inst_t *in = (inst_t *)s;
+    api->set_param(s, "synth", "Test");
+    api->set_param(s, "patch", "Pad - Loop");               /* 441 Hz sine, sustain loop */
+    wait_patch(s, "Pad - Loop");
+    api->set_param(s, "attack", "0");
+    api->set_param(s, "sustain", "1");
+    api->set_param(s, "flt_mode", "Off");
+    api->set_param(s, "at_cutoff", "0");
+
+    char ui[4096];
+    assert(api->get_param(s, "ui_hierarchy", ui, sizeof ui) > 0);
+    assert(strstr(ui, "\"Filters\"") && strstr(ui, "\"Envelopes\"") && strstr(ui, "\"Mod\"") && !strstr(ui, "\"Sound\""));
+
+    /* HP: at its default (HP 12, cutoff 0) it is bypassed; at 3.5 kHz it cuts 441 Hz. */
+    midi(s, 0x90, 60, 127);
+    render(s, 40, NULL, NULL);
+    int p0 = peak_of(s, 10);
+    assert(!in->hp_was);
+    api->set_param(s, "hp_cutoff", "0.75");
+    render(s, 40, NULL, NULL);
+    int p1 = peak_of(s, 10);
+    assert(in->hp_was);
+    api->set_param(s, "hp_mode", "Off");
+    render(s, 40, NULL, NULL);
+    int p2 = peak_of(s, 10);
+    printf("HP 12 at 3.5 kHz: 441 Hz peak %d -> %d, HP Off %d\n", p0, p1, p2);
+    assert(p1 * 10 < p0 && abs(p2 - p0) * 20 < p0);
+    all_off(s);
+
+    /* Filter envelope opens a closed LP 12 (100 Hz) on the attack, then closes. */
+    api->set_param(s, "flt_mode", "LP 12");
+    api->set_param(s, "cutoff", "0.233");
+    api->set_param(s, "flt_env", "1");
+    api->set_param(s, "fenv_attack", "0");
+    api->set_param(s, "fenv_decay", "0.2");
+    api->set_param(s, "fenv_sustain", "0");
+    midi(s, 0x90, 60, 127);
+    int pa = peak_of(s, 8);
+    render(s, 345, NULL, NULL);
+    int pb = peak_of(s, 10);
+    printf("filter envelope +6 oct on LP 12 at 100 Hz: attack peak %d, after 1 s %d\n", pa, pb);
+    assert(pa > 5 * pb);
+    all_off(s);
+    api->set_param(s, "flt_env", "-1");                     /* negative: closes further, still stable */
+    api->set_param(s, "cutoff", "0.8");
+    midi(s, 0x90, 60, 127);
+    int pn = peak_of(s, 8);
+    render(s, 345, NULL, NULL);
+    assert(pn < peak_of(s, 10));
+    all_off(s);
+    api->set_param(s, "flt_env", "0");
+    api->set_param(s, "flt_mode", "Off");
+
+    /* Pressure > Volume: silent until the pad is pressed; poly pressure per key. */
+    api->set_param(s, "at_volume", "1");
+    midi(s, 0x90, 60, 127);
+    render(s, 20, NULL, NULL);
+    int q0 = peak_of(s, 10);
+    midi(s, 0xA0, 60, 127);
+    render(s, 20, NULL, NULL);
+    int q1 = peak_of(s, 10);
+    printf("Press>Volume 100%%: no pressure %d, full pressure %d\n", q0, q1);
+    assert(q0 * 20 < p0 && q1 * 10 > p0 * 9);
+    all_off(s);
+    assert(in->key_at[60] == 0.0f);
+
+    /* Arp notes follow the strongest held key's pressure; vibrato stays in tune on average. */
+    api->set_param(s, "arp", "On");
+    midi(s, 0x90, 60, 127);
+    midi(s, 0xA0, 60, 127);
+    render(s, 100, NULL, NULL);
+    assert(peak_of(s, 40) * 10 > p0 * 9);
+    all_off(s);
+    api->set_param(s, "arp", "Off");
+    api->set_param(s, "at_volume", "0");
+    api->set_param(s, "at_vibrato", "1");
+    midi(s, 0x90, 60, 127);
+    midi(s, 0xD0, 127, 0);
+    render(s, 10, NULL, NULL);
+    int zc = render(s, 345, NULL, NULL);                    /* 441 Hz over 1 s, +-1 semitone */
+    printf("Press>Vibrato 100%%: %d cycles in 1 s\n", zc);
+    assert(zc > 420 && zc < 462);
+    midi(s, 0xD0, 0, 0);
+    all_off(s);
+    api->destroy_instance(s);
+    printf("shape OK\n");
+}
+
 static void test_play(void) {
     setenv("SAMPLESYNTH_ROOT", ROOT, 1);
     remove("/tmp/sslib/favourites.json");
@@ -502,6 +601,28 @@ static void test_play(void) {
     assert(in->arp_nlog - start == 27);
     keys(s, 0, CEG, 3);
     render(s, 100, NULL, NULL);
+    api->set_param(s, "arp_mode", "Up");
+
+    /* Live edits while it plays: a new Mode applies on the next step, a
+     * slower Rate keeps stepping (the grid used to wait in old-rate units). */
+    keys(s, 1, CEG, 3);
+    render(s, 345 * 2, NULL, NULL);
+    api->set_param(s, "arp_mode", "Down");
+    start = in->arp_nlog;
+    render(s, 345, NULL, NULL);
+    n = log_since(in, start, got, 64);
+    assert(n >= 8);
+    for (int i = 1; i + 1 < n; i++)
+        assert((got[i] == 67 && got[i + 1] == 64) || (got[i] == 64 && got[i + 1] == 60) || (got[i] == 60 && got[i + 1] == 67));
+    api->set_param(s, "arp_rate", "1/4");
+    start = in->arp_nlog;
+    render(s, 414, NULL, NULL);                          /* 1.2 s = 2 quarter steps at 120 */
+    n = in->arp_nlog - start;
+    printf("arp live edits: Down after Up, then 1/4 gives %d steps in 1.2 s\n", n);
+    assert(n >= 2 && n <= 3);
+    keys(s, 0, CEG, 3);
+    render(s, 100, NULL, NULL);
+    api->set_param(s, "arp_rate", "1/16");
     api->set_param(s, "arp_mode", "Up");
 
     /* Latch: the chord keeps playing after release; a new chord replaces it. */
@@ -612,7 +733,7 @@ static float noise(void) { rng = rng * 1664525u + 1013904223u; return (float)(in
 
 /* RMS gain (dB) of mode m on a sine, after a settling period. */
 static float sine_gain_db(int m, float fc, float reso, float drive, float hz, float amp) {
-    fstate_t st; fcoef_t c;
+    fstate_t st = { .comb = t_comb }; fcoef_t c;
     flt_reset(&st, 1);
     flt_coefs(&FMODES[m], fc, reso, 0.5f, drive, &c);
     double si = 0, so = 0;
@@ -626,7 +747,7 @@ static float sine_gain_db(int m, float fc, float reso, float drive, float hz, fl
 
 /* Worst |y| over a fast cutoff sweep with loud noise + sine, at reso r and drive d. */
 static float sweep_peak(int m, float r, float d) {
-    fstate_t st; fcoef_t c;
+    fstate_t st = { .comb = t_comb }; fcoef_t c;
     flt_reset(&st, 1);
     float peak = 0;
     for (int i = 0; i < 88200; i++) {
@@ -646,7 +767,7 @@ static float sweep_peak(int m, float r, float d) {
 
 /* RMS of the tail 0.5..1 s after a short noise burst at full resonance (self-oscillation). */
 static float ring_rms(int m) {
-    fstate_t st; fcoef_t c;
+    fstate_t st = { .comb = t_comb }; fcoef_t c;
     flt_reset(&st, 1);
     flt_coefs(&FMODES[m], 800, 1.0f, 0.5f, 0.0f, &c);
     double so = 0;
@@ -660,7 +781,7 @@ static float ring_rms(int m) {
 
 /* |mean| output for a DC input of 0.2 (a low-pass should pass it, AC-coupled ones block it). */
 static float dc_out(int m) {
-    fstate_t st; fcoef_t c;
+    fstate_t st = { .comb = t_comb }; fcoef_t c;
     flt_reset(&st, 1);
     flt_coefs(&FMODES[m], 1000, 0.0f, 0.5f, 0.0f, &c);
     double so = 0;
@@ -700,7 +821,7 @@ static void test_filter(void) {
         float p1 = sweep_peak(m, 1.0f, 0.0f), p1d = sweep_peak(m, 1.0f, 1.0f), p0d = sweep_peak(m, 0.0f, 1.0f);
         float ring = ring_rms(m), dc = dc_out(m);
         /* Cost: one voice, one second. */
-        fstate_t st; fcoef_t c; flt_reset(&st, 1); flt_coefs(f, 2000, 0.6f, 0.5f, 0.5f, &c);
+        fstate_t st = { .comb = t_comb }; fcoef_t c; flt_reset(&st, 1); flt_coefs(f, 2000, 0.6f, 0.5f, 0.5f, &c);
         struct timespec t0, t1; volatile float sink = 0;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         for (int i = 0; i < 44100; i++) sink += flt_tick(f, &st, &c, 0.3f * noise());
@@ -785,7 +906,7 @@ static void test_filter(void) {
         voice_t *v = &in->voices[k];
         if (v->stage == ENV_OFF || v->killing) continue;
         held[0]++;
-        load += CPU_VOICE_US + v->z->ch * FMODES[in->fmode_cur].cost;
+        load += voice_cost(in, mode_cost(in), v->z->ch);
     }
     api->set_param(s, "flt_mode", "Sherman");
     render(s, 4, NULL, NULL);
@@ -796,7 +917,7 @@ static void test_filter(void) {
         voice_t *v = &in->voices[k];
         if (v->stage == ENV_OFF || v->killing) continue;
         held[1]++;
-        load2 += CPU_VOICE_US + v->z->ch * FMODES[in->fmode_cur].cost;
+        load2 += voice_cost(in, mode_cost(in), v->z->ch);
     }
     printf("CPU cap: LP 12 holds %d voices (%.0f us), Sherman %d (%.0f us, budget %.0f)\n",
            held[0], load, held[1], load2, CPU_BUDGET_US);
@@ -830,6 +951,7 @@ int main(int argc, char **argv) {
     test_no_library();
     test_engine();
     test_play();
+    test_shape();
     test_filter();
     printf("selftest OK\n");
     return 0;

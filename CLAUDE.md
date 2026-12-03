@@ -13,14 +13,16 @@ Simplex multisample synth for Ableton Move, a Schwung **sound_generator**. You p
 - [x] Stage 4: Code. **Importer done** (2026-12-02): `tools/sfm_import.py` + `tools/verify_library.py` + `scripts/push_library.sh`, verified on OB/SH5 Full and SK1/DX100 Lite. **Sample engine done** (2026-12-02): `library.c` (index.json), `patch.c` (sfz subset + WAV arena), worker thread + LRU cache, Hermite voices with crossfaded/sustain loops, ADSR, velocity layers, bend, voice steal; self-test passes under ASan/UBSan/TSan. **Filter done** (2026-12-02): `filter.h`, 31 analog-modelled modes gathered from Fizzik, Aphex, Res, JX, Krautdrums, Forge, Sher and Fouille, 10 ms mode crossfade, CPU measured on device. **Device test passed** (2026-12-02): Junos + Polaris, 73 patches. **Pages simplified** (2026-12-03): Patch / Sound / Arp / Play / Settings, Envelope presets, Drive. **Filter rebuilt** (2026-12-03): 36 circuit models on six engines checked against the real hardware ([docs/filter-research.md](docs/filter-research.md)), Drive inside each circuit, 2× half-band for nonlinear engines, Buchla LPG with vactrol voice; device-measured, with a CPU voice cap (1300 µs share, per-mode cost in `FMODES[].cost`). **Play features done** (2026-12-03): `arp.c` (14 modes, sample-accurate, synced to Move's transport, swing, gate, ratchet, mutate, latch), favourites.json, polyphonic glide, mod wheel and aftertouch to cutoff, missing-patch fallback. Stage 4 complete.
 - [x] Stage 5: DSP review (2026-12-03): oversampler denormal guard, Sustain 0 ends the held voice, state key lookup skips values; device: 73 patches load, worst block 1.23 ms.
 - [x] Stage 6: Build + deploy (2026-12-03).
-- [ ] Stages 7–10: on-device play test, UI review, release, catalog
+- [~] Stage 7: on-device play test. Round 1 (2026-12-03): arp edits now apply while it plays; added the HP filter + filter envelope (Filters / Envelopes pages, Sound page removed) and the Mod page (pad pressure and mod wheel destinations).
+- [ ] Stages 8–10: UI review, release, catalog
 
 ## Layout (target)
 ```
 src/dsp/samplesynth.c     plugin_api_v2 entry, params, state, ui_hierarchy, chain_params
 src/dsp/library.c         index.json reader (skips synths whose folder is missing)
 src/dsp/patch.c           patch.sfz subset parser + 16-bit WAV arena + per-note zone lists
-src/dsp/filter.h          36-mode circuit-modelled filter + Drive (header-only so the per-sample path inlines)
+src/dsp/filter.h          36-mode circuit-modelled filter + Drive (header-only so the per-sample path inlines);
+                          the main filter and the HP filter (HP modes only) both run on it; voices own the BBD lines
                           (worker thread, LRU cache and voices live in samplesynth.c)
 src/dsp/arp.c             arpeggiator (modes, octaves, swing, gate, ratchet, mutate, latch; sample-accurate events)
 src/module.json           ui_hierarchy + chain_params (static parts)
@@ -44,7 +46,8 @@ Source library on the desktop: `D:\0. SAMPLES && BANQUES DE SONS\SAMPLES FROM MA
 - Trigger params (Add Fav, Fav Up/Down/Remove, Rescan) are `"access":"write"` momentary triggers (Schwung ≥1.0), handled in `fire_trigger()`.
 - Envelope and glide times are **continuous floats in seconds** (unit `sec`, step 0.01, like Mello): the user chose smooth knobs over stepped time enums (2026-12-03). Every page has exactly 8 knobs and no menu-only params.
 - Enum `set_param` accepts the option name or a pure integer index (`parse_index`), never `atoi` of an unknown name.
-- **CPU voice cap:** a new or changed filter mode needs its `cost` measured with `dist/device_test` on the Move (CPU_BUDGET_US in samplesynth.c).
+- **CPU voice cap:** a new or changed filter mode needs its `cost` measured with `dist/device_test` on the Move (CPU_BUDGET_US in samplesynth.c). The cap counts main + HP filter per channel and `CPU_FENV_US` per voice while Env Amount is on.
+- **Keep the voice loop small:** the Move's I-cache is tight. A second inlined `flt_tick` call site cost ~7 µs per voice on everything; per-sample helpers that switch over filter engines (`hp_run`) and per-block setup (`voice_coefs`) are `noinline`. A/B any render-loop change against the previous `.so` with `device_test` (load on the Move varies, so run old/new/old/new).
 - **Audio thread:** no malloc, free, file I/O, logging or blocking locks. Patch loading posts to a worker, and `render_block` swaps with `trylock`.
 - Every user param goes through `get_param("state")` / `set_param("state")`, with a whitespace-tolerant JSON parser.
 - Guard every host callback (`get_bpm`, `get_beat_position`, `get_clock_status`) for NULL. Never declare host_api fields beyond what the Schwung header has.

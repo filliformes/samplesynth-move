@@ -154,7 +154,7 @@ static const fmode_t FMODES[] = {
 typedef struct {
     float z[FLT_NZ];                 /* engine state; secant gains are stored as (gain - 1) so zero = linear */
     float os[32];                    /* half-band up/down allpass states */
-    float comb[FLT_COMB_LEN];
+    float *comb;                     /* BBD delay line of FLT_COMB_LEN, owned by the caller (NULL: never runs BBD) */
     int   ci;
     int   fill;                      /* samples written since the comb was reset (no memset on the audio thread) */
 } fstate_t;

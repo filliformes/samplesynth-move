@@ -22,7 +22,7 @@ Background, library facts and prior art: [docs/library-analysis.md](docs/library
 |---|---|---|
 | D1 | Storage tier | **Per synth**: the importer writes Full or Lite for each synth |
 | D2 | Patch defaults | **Preset's own settings** (from the `.adg`): vel→amp and bend range on every live patch change, the envelope while Envelope = Patch. The Neutral toggle was dropped (2026-12-03): on Samples From Mars it made no audible difference. |
-| D3 | Pages | Revised 2026-12-03 for simplicity: **Patch (root) + Sound + Arp + Play + Settings**, 8 knobs each, **no menu-only params**. Drive is back (into each filter circuit's nonlinearity). Envelope preset knob as in Mello. Times are continuous seconds. Removed: Octave, Defaults, Fav Edit, Load on Synth, Arp Pattern, Ratchet count/chance pair. |
+| D3 | Pages | Revised 2026-12-03 for simplicity: **Patch (root) + Filters + Envelopes + Mod + Arp + Play + Settings** (Sound split into Filters and Envelopes, Mod added, same day), 8 knobs each, **no menu-only params**. Drive is back (into each filter circuit's nonlinearity). Envelope preset knob as in Mello. Times are continuous seconds. Removed: Octave, Defaults, Fav Edit, Load on Synth, Arp Pattern, Ratchet count/chance pair. |
 | D4 | Engine | In-house C sampler, reusing Mello's WAV loader and async-load pattern. No sfizz/xsynth, no LGPL. |
 
 ## 2. System overview
@@ -91,16 +91,21 @@ python tools/sfm_import.py --out <out> --reindex
 - Playback: per-voice fractional read position, **cubic Hermite** interpolation, rate = `2^((note − root + tune + bend)/12)`.
 - **Loops**: forward loop with crossfade, using the `.adg` points. When a zone has no loop, play to the end with a 256-sample edge fade (Multisampler's EOF-click fix).
 - Velocity layers chosen per note-on. Velocity → amp (Settings amount).
-- Pitch bend (±2 default, Play page 0–12). **Mod wheel** (CC 1) opens the cutoff up to +4 octaves; **aftertouch** up to +2 octaves, per voice from Move's pad pressure (poly aftertouch) or for all voices from channel pressure (whichever is higher). Fixed amounts: no page has room for depth knobs.
+- Pitch bend (±2 default, Play page 0–12).
+- **Mod page** (pressure and mod wheel). Pressure is per voice from Move's pad pressure (poly aftertouch) or for all voices from channel pressure, whichever is higher; arp notes follow the strongest held key. Destinations: **Press>Cutoff** (0–4 octaves, default 25 % = +1 octave), **Press>Reso**, **Press>Drive** (added to the knobs), **Press>Volume** (at 100 % a note is silent until pressed, ramped per block), **Press>Vibrato** (up to ±1 semitone). The mod wheel (CC 1): **Mod>Cutoff** (0–4 octaves, default 100 %) and **Mod>Vibrato**. **Vib Rate** 0.5–12 Hz (one sine LFO for all voices, pitch stepped per block).
 
-### 4.3 Amp envelope
+### 4.3 Envelopes (Envelopes page: amp on knobs 1–4, filter on 5–8)
 Linear-attack, exponential decay/release ADSR per voice. Attack (0–5 s), Decay (0–5 s), Release (0–10 s) and Glide (0–2 s) are **continuous floats in seconds** (unit `sec`, step 0.01, as in Mello); the host maps them linearly. Sustain 0–100 %.
 
 **Envelope** preset (enum, Mello style): Patch, Keys, Pluck, Pluck Bass, Stab, Staccato, Gate, Organ, Strings, Pad, Slow Pad, Swell, Reverse Swell, Soft Lead, Brass, Pizzicato, Drone, Custom. Turning it sets A/D/S/R; changing any of the four by hand shows Custom. Patch = the patch's own `<global>` ampeg values (re-applied on each patch change). State restore keeps both the preset name and the four values as saved.
 
-**Drive** (Sound page): goes **into each filter circuit's own nonlinearity**, not into a generic clipper in front. Each mode declares where its circuit saturates (`knee`), and full Drive puts a half-scale input 3× past that knee. The output is made up by the same law, so Drive changes the circuit's behaviour (compression, harmonics, the resonance squashing) far more than its loudness: a 0.25 sine in the passband comes out about +6 dB at full Drive in every mode. OTA designs whose integrators only see the error signal (so their passband never saturates in the core) model their input stage instead: the mixer or input OTA in front of the chip (`pre`). In Off, Drive is a plain tanh. Smoothed per block.
+**Filter envelope**: the same ADSR shape (Flt Attack 0–5 s, Flt Decay 0–5 s, Flt Sustain, Flt Release 0–10 s; defaults 1 ms / 0.4 s / 0 / 0.3 s), retriggered with each voice. **Env Amount** (Filters page, bipolar, ±6 octaves) moves both cutoffs, main and HP, by the same amount, so the band between them sweeps together. With Env Amount at 0 nothing is recomputed; otherwise both filters' coefficients follow the envelope every 16 samples (~5 µs per voice on the Move, `CPU_FENV_US`). The Envelope presets only set the amp envelope.
+
+**Drive** (Filters page): goes **into each filter circuit's own nonlinearity**, not into a generic clipper in front. Each mode declares where its circuit saturates (`knee`), and full Drive puts a half-scale input 3× past that knee. The output is made up by the same law, so Drive changes the circuit's behaviour (compression, harmonics, the resonance squashing) far more than its loudness: a 0.25 sine in the passband comes out about +6 dB at full Drive in every mode. OTA designs whose integrators only see the error signal (so their passband never saturates in the core) model their input stage instead: the mixer or input OTA in front of the chip (`pre`). In Off, Drive is a plain tanh. Smoothed per block.
 
 ### 4.4 Multimode filter (per voice), `src/dsp/filter.h`
+**HP filter** (Filters page, knobs 5–8): a second filter in series after the main one, HP modes only: Off, HP 6, HP 12 (default), Ladder HP, MS-20 HP, the same circuit models as in the main list, without Drive. HP Cutoff 20 Hz–20 kHz (no keytrack), HP Resonance. It is bypassed (no CPU) while HP Cutoff is at 0 and Env Amount cannot lift it, and reset when it comes back; a mode change crossfades over 10 ms like the main filter. Its cost counts in the CPU voice cap. Filter state no longer embeds the BBD line: voices own it (`comb`), so the HP states stay small.
+
 Shared cutoff and resonance, keytrack (Play page, default 50 %), velocity → cutoff (Play page, up to −4 octaves at low velocity). Cutoff 20 Hz–20 kHz exponential, smoothed per voice in octaves (~10 ms). The filter sits before the amp envelope; stereo zones get one filter per channel.
 
 **36 modes, rebuilt 2026-12-03 against their real circuits** (research, per-circuit facts and citations: [docs/filter-research.md](docs/filter-research.md)). All clean-room from published circuit analyses; no GPL code. Six engines carry them:
@@ -150,6 +155,7 @@ Changing mode crossfades over 10 ms (old and new filter both run for that window
 **Measured on the Move (2026-12-03, `dist/device_test`, Drive on, avg render_block in µs of the 2902 µs block):** 16 voices: Off 216, LPG 294, Resonator 295, BBD Comb 321, Juno 412, LP 12 448, MS-20 592, Polivoks 630, Steiner 634, MS-20 OTA 709, Moog 809, OB-Xa 978, Wasp 1024, VCS3 1137, TB-303 1280, Sherman 1485. 32 voices before the cap: Off 474, Moog 1596, Wasp 2073, OB-Xa 2161, VCS3 2411, TB-303 2487, Sherman 2973 (over budget); with the cap: Moog 1168, OB-Xa 1225, Wasp 1200, TB-303 1265, VCS3 1230, Sherman 1354. **CPU voice cap** (chosen 2026-12-03): every mode carries its measured cost (`cost` in filter.h, µs per channel per block); a voice costs 13.5 µs plus its channels × that cost. The allocator fades out the oldest voice whenever a new note would take the synth past **1300 µs** (its share of the block) or past Voices, and a switch to a heavier mode sheds voices the same way. So Off, LP 12, LPG and the cheap modes keep all 32 voices, while Sherman holds 14 mono voices, TB-303 16, OB-Xa 21 and Moog 25 (half that for stereo zones). The BBD comb clears its delay lazily (a fill counter, no memset on the audio thread); the diode ladder takes one warm-started Newton step per sample.
 
 ### 4.5 Arpeggiator (built in, before the voice allocator), `src/dsp/arp.c`
+- Every setting applies while it plays: Mode / Octaves / Oct Mode rebuild the pattern in place (the position carries over), a new Rate restarts the grid at that rate's next step.
 - **Sample-accurate**: each block, the arp returns the note events inside it with frame offsets; a voice starts (and an arp note releases) at that frame. Arp notes carry their own id, so a key release never cuts them and a gate past the next step (Gate > 100 %) overlaps cleanly.
 - Keys always reach the arp, even while it is Off, so turning it on mid-chord starts it at once (the live voices hand over). Turning it Off ends its notes; keys then play directly again.
 - **Sync**: `host->get_beat_position()` when transport runs (steps land on Move's grid, so the first step waits for the next grid point), otherwise free-run at `host->get_bpm()` (fallback 120) starting on the first key. A transport jump or a clock-source change resets the grid and ends pending notes. Guard every host pointer.
@@ -171,7 +177,9 @@ Every level has exactly 8 knobs and its menu lists the same 8 (no menu-only para
 | Level | Knobs 1–8 |
 |---|---|
 | **root = Patch** | Synth, Patch, Cutoff, Resonance, Envelope, Attack, Release, Volume |
-| **Sound** | Cutoff, Resonance, Drive, Filter Mode, Attack, Decay, Sustain, Release |
+| **Filters** | Cutoff, Resonance, Drive, Filter Mode, HP Cutoff, HP Resonance, Env Amount, HP Mode |
+| **Envelopes** | Attack, Decay, Sustain, Release, Flt Attack, Flt Decay, Flt Sustain, Flt Release |
+| **Mod** | Press>Cutoff, Press>Reso, Press>Drive, Press>Volume, Press>Vibrato, Mod>Cutoff, Mod>Vibrato, Vib Rate |
 | **Arp** | Arp, Mode, Rate, Octaves, Gate, Swing, Ratchet, Mutate |
 | **Play** | Glide, Bend Range, Vel→Amp, Vel→Cutoff, Keytrack, Voices, Arp Oct Mode, Arp Velocity |
 | **Settings** | MIDI Ch, Fav, Add Fav, Remove Fav, Fav Up, Fav Down, Rescan, Cache |
@@ -194,7 +202,7 @@ Every level has exactly 8 knobs and its menu lists the same 8 (no menu-only para
 - **Disk**: Full ~22 GB for all 17 synths; Lite ~7–8 GB. Per-synth sizes are in the analysis doc.
 
 ## 8. Out of scope for v0.1
-Filter envelope, LFO, effects (use Move/Schwung FX slots), round robin, release samples, editing loop points on device, importing Kontakt/EXS directly.
+A free LFO (beyond vibrato), effects (use Move/Schwung FX slots), round robin, release samples, editing loop points on device, importing Kontakt/EXS directly.
 
 ## 9. Open items to verify while coding
 - Ableton `SustainLoop` mode values (0 = off, 1 = forward, 2 = ping-pong?, 3 = ?): confirm against a looped preset and how it sounds in Live.

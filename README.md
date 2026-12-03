@@ -42,10 +42,16 @@ libraries, under their own licenses.
 
 | Page | Knobs |
 |---|---|
-| Patch | Synth, Patch, Fav, Add Fav, Octave, Cutoff, Release, Volume |
-| Sound | Attack, Decay, Sustain, Release, Mode, Cutoff, Reso, Volume |
-| Arp | Arp, Mode, Rate, Octaves, Gate, Swing, Pattern, Mutate |
-| Settings | MIDI Ch, Voices, Glide, Bend Range, Vel>Amp, Defaults, Cache, Fav Edit |
+| Patch | Synth, Patch, Cutoff, Resonance, Envelope, Attack, Release, Volume |
+| Filters | Cutoff, Resonance, Drive, Filter Mode, HP Cutoff, HP Resonance, Env Amount, HP Mode |
+| Envelopes | Attack, Decay, Sustain, Release, Flt Attack, Flt Decay, Flt Sustain, Flt Release |
+| Mod | Press>Cutoff, Press>Reso, Press>Drive, Press>Volume, Press>Vibrato, Mod>Cutoff, Mod>Vibrato, Vib Rate |
+| Arp | Arp, Mode, Rate, Octaves, Gate, Swing, Ratchet, Mutate |
+| Play | Glide, Bend Range, Vel>Amp, Vel>Cutoff, Keytrack, Voices, Arp Oct Mode, Arp Velocity |
+| Settings | MIDI Ch, Fav, Add Fav, Remove Fav, Fav Up, Fav Down, Rescan, Cache |
+
+Pad pressure works out of the box (Press>Cutoff opens the filter by an octave); set Move's
+pad pressure to poly aftertouch for per-pad control.
 
 ## Building
 

@@ -48,7 +48,9 @@ typedef struct {
     int      nkey;
     uint8_t  note[ARP_MAX_NOTES], nvel[ARP_MAX_NOTES];    /* what the arp plays (keys or the latched chord) */
     int      nnote;
-    int      dirty;                                        /* notes changed: rebuild the pattern */
+    int      dirty;                                        /* notes or pattern settings changed: rebuild */
+    int      bmode, boct, boctmode;                        /* settings the pattern was built with */
+    double   last_L;                                       /* step length of the last block (beats) */
 
     int16_t  pat[ARP_MAX_PAT];                             /* note index | octave << 8 */
     int      plen;

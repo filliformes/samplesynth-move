@@ -90,6 +90,10 @@ static const host_api_v1_t *g_host = NULL;
 /* ── Option tables ───────────────────────────────────────────────────────── */
 
 static const char *FILTER_MODES[N_FMODES];        /* names from FMODES (filter.h), filled at init */
+/* The HP filter (Filters page, knobs 5-8) runs these FMODES after the main one. */
+static const char *HP_MODES[] = { "Off", "HP 6", "HP 12", "Ladder HP", "MS-20 HP" };
+#define N_HPMODES ((int)(sizeof HP_MODES / sizeof HP_MODES[0]))
+static int HP_FM[N_HPMODES];                       /* FMODES index of each, filled at init */
 static const char *ARP_ONOFF[] = { "Off", "On", "Latch" };
 static const char *ARP_MODES[] = {
     "Up", "Down", "UpDown", "DownUp", "Up&Down", "Converge", "Diverge",
@@ -143,6 +147,8 @@ typedef enum { PT_FLOAT, PT_INT, PT_ENUM, PT_DYN, PT_TRIG } ptype_t;
 enum {
     P_SYNTH, P_PATCH, P_ENVPRE, P_ATTACK, P_DECAY, P_SUSTAIN, P_RELEASE,
     P_FMODE, P_CUTOFF, P_RESO, P_DRIVE, P_VOLUME,
+    P_HPCUT, P_HPRESO, P_FENVAMT, P_HPMODE, P_FATTACK, P_FDECAY, P_FSUSTAIN, P_FRELEASE,
+    P_ATCUT, P_ATRESO, P_ATDRIVE, P_ATVOL, P_ATVIB, P_MWCUT, P_MWVIB, P_VIBRATE,
     P_ARP, P_ARP_MODE, P_ARP_RATE, P_ARP_OCT, P_ARP_GATE, P_ARP_SWING, P_ARP_RATCHET, P_ARP_MUTATE,
     P_GLIDE, P_BEND, P_VELAMP, P_VELCUT, P_KEYTRACK, P_VOICES, P_ARP_OCTMODE, P_ARP_VEL,
     P_MIDICH, P_FAV, P_ADD_FAV, P_FAV_REMOVE, P_FAV_UP, P_FAV_DOWN, P_RESCAN, P_CACHE,
@@ -177,6 +183,22 @@ static const pdef_t PARAMS[P_COUNT] = {
     [P_RESO]       = F("reso",       "Resonance", "%", 0, 1, 0.0f, 0.01f),
     [P_DRIVE]      = F("drive",      "Drive",     "%", 0, 1, 0.0f, 0.01f),
     [P_VOLUME]     = F("volume",     "Volume",    "%", 0, 1, 0.8f, 0.01f),
+    [P_HPCUT]      = F("hp_cutoff",  "HP Cutoff",    "%", 0, 1, 0.0f, 0.005f),
+    [P_HPRESO]     = F("hp_reso",    "HP Resonance", "%", 0, 1, 0.0f, 0.01f),
+    [P_FENVAMT]    = F("flt_env",    "Env Amount",   "%", -1, 1, 0.0f, 0.01f),
+    [P_HPMODE]     = E("hp_mode",    "HP Mode", HP_MODES, 2),
+    [P_FATTACK]    = F("fenv_attack",  "Flt Attack",  "sec", 0, 5,  0.001f, 0.01f),
+    [P_FDECAY]     = F("fenv_decay",   "Flt Decay",   "sec", 0, 5,  0.4f,   0.01f),
+    [P_FSUSTAIN]   = F("fenv_sustain", "Flt Sustain", "%",   0, 1,  0.0f,   0.01f),
+    [P_FRELEASE]   = F("fenv_release", "Flt Release", "sec", 0, 10, 0.3f,   0.01f),
+    [P_ATCUT]      = F("at_cutoff",  "Press>Cutoff",  "%", 0, 1, 0.25f, 0.01f),
+    [P_ATRESO]     = F("at_reso",    "Press>Reso",    "%", 0, 1, 0.0f,  0.01f),
+    [P_ATDRIVE]    = F("at_drive",   "Press>Drive",   "%", 0, 1, 0.0f,  0.01f),
+    [P_ATVOL]      = F("at_volume",  "Press>Volume",  "%", 0, 1, 0.0f,  0.01f),
+    [P_ATVIB]      = F("at_vibrato", "Press>Vibrato", "%", 0, 1, 0.0f,  0.01f),
+    [P_MWCUT]      = F("mw_cutoff",  "Mod>Cutoff",    "%", 0, 1, 1.0f,  0.01f),
+    [P_MWVIB]      = F("mw_vibrato", "Mod>Vibrato",   "%", 0, 1, 0.0f,  0.01f),
+    [P_VIBRATE]    = F("vib_rate",   "Vib Rate",     "Hz", 0.5f, 12, 5.5f, 0.1f),
     [P_ARP]        = E("arp",        "Arp", ARP_ONOFF, 0),
     [P_ARP_MODE]   = E("arp_mode",   "Mode", ARP_MODES, 0),
     [P_ARP_RATE]   = E("arp_rate",   "Rate", ARP_RATES, 12),
@@ -239,7 +261,12 @@ typedef struct {
     int   delay;                 /* frames before the voice starts (arp steps inside a block) */
     int   rel_at;                /* frame of this block where the voice releases, -1 none */
     uint32_t age;
+    int   fstage;                /* filter envelope stage (ENV_*) */
+    float fenv;                  /* filter envelope 0..1 */
+    float pg;                    /* pressure > volume gain, ramped per block */
     fstate_t fs[2][2];           /* [filter slot][channel]; two slots for the mode crossfade */
+    fstate_t hs[2][2];           /* HP filter, same slots (no BBD line) */
+    float comb[2][2][FLT_COMB_LEN];   /* BBD lines of fs */
 } voice_t;
 
 /* ── Instance ────────────────────────────────────────────────────────────── */
@@ -274,6 +301,8 @@ typedef struct {
     arp_t    arp;
     int      arp_was;                /* Arp param last block */
     float    mod, chan_at;           /* mod wheel, channel pressure 0..1 */
+    float    key_at[128];            /* poly pressure of each held key (arp notes follow the strongest) */
+    float    vib_ph;                 /* vibrato LFO phase, cycles */
     int      last_note;              /* glide source, -1 none */
     uint8_t  arp_log[64];            /* last arp notes (tests) */
     int      arp_nlog;
@@ -309,6 +338,7 @@ typedef struct {
     /* Filter mode crossfade (audio thread) */
     int      fmode_cur, fmode_old, fslot;
     int      fxf;                    /* crossfade samples left */
+    int      hmode_cur, hmode_old, hslot, hxf, hp_was;   /* HP filter: the same crossfade; on/bypassed */
     float    drive_sm;               /* smoothed Drive */
 } inst_t;
 
@@ -689,6 +719,10 @@ static void *create_instance(const char *module_dir, const char *json_defaults) 
     s->last_req = -1;
     s->cache_sel = (int)s->val[P_CACHE];
     s->fmode_cur = s->fmode_old = (int)s->val[P_FMODE];
+    s->hmode_cur = s->hmode_old = (int)s->val[P_HPMODE];
+    for (int k = 0; k < MAX_VOICES; k++)
+        for (int sl = 0; sl < 2; sl++)
+            for (int c = 0; c < 2; c++) s->voices[k].fs[sl][c].comb = s->voices[k].comb[sl][c];
     favs_init(s);
     arp_init(&s->arp);
     s->last_note = -1;
@@ -731,15 +765,31 @@ static void voice_kill(voice_t *v) {
 #define CPU_VOICE_US   13.5f     /* sample read + envelope, per voice per 128-frame block */
 #define CPU_BUDGET_US  1300.0f   /* the synth's share of the 2902 us block */
 
+#define CPU_FENV_US    6.0f      /* Env Amount on: both filters' coefficients every 16 samples, per voice */
+
+/* The HP filter runs unless its mode is Off, or it would sit at 20 Hz
+ * (cutoff knob at 0 and no envelope lifting it). */
+static int hp_active(const inst_t *s, int mode) {
+    return mode > 0 && (s->val[P_HPCUT] > 0.0f || s->val[P_FENVAMT] > 0.0f);
+}
+
+/* Per channel: main filter + HP filter (the heavier of old/new while crossfading). */
 static float mode_cost(const inst_t *s) {
     int fm = (int)s->val[P_FMODE];
     if (fm < 0 || fm >= N_FMODES) fm = s->fmode_cur;
     float c = FMODES[fm].cost;
     if (s->fxf > 0 && FMODES[s->fmode_old].cost > c) c = FMODES[s->fmode_old].cost;
-    return c;
+    int hm = (int)s->val[P_HPMODE];
+    if (hm < 0 || hm >= N_HPMODES) hm = s->hmode_cur;
+    float h = hp_active(s, hm) ? FMODES[HP_FM[hm]].cost : 0.0f;
+    if (s->hxf > 0 && hp_active(s, s->hmode_old) && FMODES[HP_FM[s->hmode_old]].cost > h) h = FMODES[HP_FM[s->hmode_old]].cost;
+    return c + h;
 }
 
-static float voice_cost(float mc, int nch) { return CPU_VOICE_US + (float)nch * mc; }
+static float voice_cost(const inst_t *s, float mc, int nch) {
+    float e = fabsf(s->val[P_FENVAMT]) > 1e-4f ? CPU_FENV_US : 0.0f;
+    return CPU_VOICE_US + e + (float)nch * mc;
+}
 
 /* Fade out the oldest voices until the held ones fit the budget plus `need`
  * (and fewer than `limit` remain when one is about to be added). */
@@ -753,7 +803,7 @@ static void cpu_cap(inst_t *s, float need, int limit) {
             voice_t *v = &s->voices[i];
             if (v->stage == ENV_OFF || v->killing) continue;
             active++;
-            load += voice_cost(mc, v->z->ch);
+            load += voice_cost(s, mc, v->z->ch);
             if (!oldest || v->age < oldest->age) oldest = v;
         }
         if (!oldest || (active < limit && load + need <= CPU_BUDGET_US)) return;
@@ -762,7 +812,7 @@ static void cpu_cap(inst_t *s, float need, int limit) {
 }
 
 static voice_t *alloc_voice(inst_t *s, int nch) {
-    cpu_cap(s, voice_cost(mode_cost(s), nch), (int)s->val[P_VOICES]);
+    cpu_cap(s, voice_cost(s, mode_cost(s), nch), (int)s->val[P_VOICES]);
     for (int i = 0; i < MAX_VOICES; i++)
         if (s->voices[i].stage == ENV_OFF) return &s->voices[i];
     voice_t *v = NULL;                                     /* all 32 busy fading */
@@ -803,7 +853,10 @@ static void note_on_at(inst_t *s, int note, int vel, int delay, uint32_t tag) {
     v->vac = 0.0f;
     int comb = FMODES[s->fmode_cur].eng == FE_BBD || FMODES[s->fmode_old].eng == FE_BBD;
     for (int sl = 0; sl < 2; sl++)
-        for (int c = 0; c < 2; c++) flt_reset(&v->fs[sl][c], comb);
+        for (int c = 0; c < 2; c++) { flt_reset(&v->fs[sl][c], comb); flt_reset(&v->hs[sl][c], 0); }
+    v->fstage = ENV_A;
+    v->fenv = 0.0f;
+    v->pg = 1.0f - s->val[P_ATVOL] * (1.0f - s->chan_at);   /* refined per block from the key's pressure */
     v->pp = p;
     v->z = z;
     v->note = note;
@@ -835,6 +888,7 @@ static void note_on(inst_t *s, int note, int vel) { note_on_at(s, note, vel, 0, 
 static void voice_release(voice_t *v) {
     if (v->stage == ENV_OFF || v->stage == ENV_R) return;
     v->stage = ENV_R;
+    v->fstage = ENV_R;
     if (v->z && v->z->loop_mode == LOOP_SUSTAIN) v->looping = 0;   /* play the tail */
 }
 
@@ -879,20 +933,23 @@ static void on_midi(void *instance, const uint8_t *msg, int len, int source) {
         arp_key(&s->arp, d1, d2, latch);
         if (!arp) note_on(s, d1, d2);
     } else if (st == 0x80 || (st == 0x90 && !d2)) {
+        s->key_at[d1 & 127] = 0.0f;
         arp_key(&s->arp, d1, 0, latch);
         if (!arp) note_off(s, d1);
     } else if (st == 0xE0) {
         int bend = ((int)d2 << 7) | d1;
         s->bend_st = (bend - 8192) / 8192.0f * s->val[P_BEND];
-    } else if (st == 0xB0 && d1 == 1) {         /* mod wheel: cutoff up to +4 octaves */
+    } else if (st == 0xB0 && d1 == 1) {         /* mod wheel (Mod page: cutoff, vibrato) */
         s->mod = d2 / 127.0f;
-    } else if (st == 0xD0) {                    /* channel pressure: cutoff up to +2 octaves */
+    } else if (st == 0xD0) {                    /* channel pressure: every voice (Mod page) */
         s->chan_at = d1 / 127.0f;
-    } else if (st == 0xA0) {                    /* poly aftertouch (Move pads), per voice */
+    } else if (st == 0xA0) {                    /* poly aftertouch (Move pads): that key's voice */
+        s->key_at[d1 & 127] = d2 / 127.0f;
         for (int i = 0; i < MAX_VOICES; i++)
             if (s->voices[i].note == d1 && s->voices[i].stage != ENV_OFF && !s->voices[i].tag) s->voices[i].at = d2 / 127.0f;
     } else if (st == 0xB0 && (d1 == 120 || d1 == 123)) {
         arp_clear(&s->arp);
+        memset(s->key_at, 0, sizeof s->key_at);
         all_release(s);
     }
 }
@@ -1099,9 +1156,10 @@ static int append_opts(char *buf, int len, int n, const char *const *opts, int c
     return append(buf, len, n, "%s", "]");
 }
 
-/* Schwung graphics: the four envelope knobs draw one ADSR curve (Sound page,
- * knobs 5-8), Cutoff + Resonance draw the filter response and read Filter
- * Mode for its shape without covering that knob (span:false). */
+/* Schwung graphics: each set of four envelope knobs draws one ADSR curve
+ * (Envelopes page: amp on 1-4, filter on 5-8); Cutoff + Resonance draw the
+ * filter response and read Filter Mode for its shape without covering that
+ * knob (span:false), and the HP knobs draw their own. */
 static const char *viz_of(int p) {
     switch (p) {
     case P_ATTACK:  return "{\"group\":\"amp\",\"role\":\"attack\"}";
@@ -1111,6 +1169,13 @@ static const char *viz_of(int p) {
     case P_CUTOFF:  return "{\"group\":\"flt\",\"role\":\"cutoff\"}";
     case P_RESO:    return "{\"group\":\"flt\",\"role\":\"resonance\"}";
     case P_FMODE:   return "{\"group\":\"flt\",\"role\":\"mode\",\"span\":false}";
+    case P_FATTACK: return "{\"group\":\"fenv\",\"role\":\"attack\"}";
+    case P_FDECAY:  return "{\"group\":\"fenv\",\"role\":\"decay\"}";
+    case P_FSUSTAIN:return "{\"group\":\"fenv\",\"role\":\"sustain\"}";
+    case P_FRELEASE:return "{\"group\":\"fenv\",\"role\":\"release\"}";
+    case P_HPCUT:   return "{\"group\":\"hpf\",\"role\":\"cutoff\"}";
+    case P_HPRESO:  return "{\"group\":\"hpf\",\"role\":\"resonance\"}";
+    case P_HPMODE:  return "{\"group\":\"hpf\",\"role\":\"mode\",\"span\":false}";
     case P_VOLUME:  return "{\"kind\":\"fader\"}";
     default:        return NULL;
     }
@@ -1162,7 +1227,9 @@ static int build_chain_params(inst_t *s, char *buf, int len) {
 
 #define KN(a,b,c,d,e,f,g,h) "[\"" a "\",\"" b "\",\"" c "\",\"" d "\",\"" e "\",\"" f "\",\"" g "\",\"" h "\"]"
 #define K_PATCH    KN("synth","patch","cutoff","reso","env_preset","attack","release","volume")
-#define K_SOUND    KN("cutoff","reso","drive","flt_mode","attack","decay","sustain","release")
+#define K_FILTERS  KN("cutoff","reso","drive","flt_mode","hp_cutoff","hp_reso","flt_env","hp_mode")
+#define K_ENVS     KN("attack","decay","sustain","release","fenv_attack","fenv_decay","fenv_sustain","fenv_release")
+#define K_MOD      KN("at_cutoff","at_reso","at_drive","at_volume","at_vibrato","mw_cutoff","mw_vibrato","vib_rate")
 #define K_ARP      KN("arp","arp_mode","arp_rate","arp_oct","arp_gate","arp_swing","arp_ratchet","arp_mutate")
 #define K_PLAY     KN("glide","bend","vel_amp","vel_cutoff","keytrack","voices","arp_octmode","arp_vel")
 #define K_SETTINGS KN("midi_ch","fav","add_fav","fav_remove","fav_up","fav_down","rescan","cache")
@@ -1172,9 +1239,10 @@ static int build_chain_params(inst_t *s, char *buf, int len) {
 static const char *UI_HIERARCHY =
     "{\"modes\":null,\"pad_layout\":\"chromatic\",\"levels\":{"
     "\"root\":{\"name\":\"SampleSynth\",\"knobs\":" K_PATCH ","
-      "\"params\":[" LINK("Patch") "," LINK("Sound") "," LINK("Arp") "," LINK("Play") "," LINK("Settings") "]},"
-    LEVEL("Patch", K_PATCH) "," LEVEL("Sound", K_SOUND) "," LEVEL("Arp", K_ARP) ","
-    LEVEL("Play", K_PLAY) "," LEVEL("Settings", K_SETTINGS)
+      "\"params\":[" LINK("Patch") "," LINK("Filters") "," LINK("Envelopes") "," LINK("Mod") ","
+                      LINK("Arp") "," LINK("Play") "," LINK("Settings") "]},"
+    LEVEL("Patch", K_PATCH) "," LEVEL("Filters", K_FILTERS) "," LEVEL("Envelopes", K_ENVS) ","
+    LEVEL("Mod", K_MOD) "," LEVEL("Arp", K_ARP) "," LEVEL("Play", K_PLAY) "," LEVEL("Settings", K_SETTINGS)
     "}}";
 
 static int get_param(void *instance, const char *key, char *buf, int buf_len) {
@@ -1344,6 +1412,35 @@ static void try_swap(inst_t *s) {
     pthread_mutex_unlock(&s->mu);
 }
 
+/* One voice's filter set for a block: main (current, old while crossfading)
+ * and HP (current, old), with its pressure-adjusted resonance and drive. */
+typedef struct {
+    const fmode_t *mc, *mo, *hc, *ho;
+    int   xf, hcur, hold;
+    float reso, drive, hreso;
+} fset_t;
+
+static __attribute__((noinline)) void voice_coefs(const fset_t *f, float oct, float hoct,
+                               fcoef_t *cc, fcoef_t *co, fcoef_t *hc, fcoef_t *ho) {
+    float fc = exp2f(oct), pos = (oct - LOG2_20) * (1.0f / LOG2_1000);
+    flt_coefs(f->mc, fc, f->reso, pos, f->drive, cc);
+    if (f->xf) flt_coefs(f->mo, fc, f->reso, pos, f->drive, co);
+    float hfc = exp2f(hoct), hpos = (hoct - LOG2_20) * (1.0f / LOG2_1000);
+    if (f->hcur) flt_coefs(f->hc, hfc, f->hreso, hpos, 0.0f, hc);
+    if (f->hold) flt_coefs(f->ho, hfc, f->hreso, hpos, 0.0f, ho);
+}
+
+/* HP stage: Off (or bypassed) passes through; a mode change crossfades. */
+static __attribute__((noinline)) float hp_run(const fset_t *f, fstate_t *sc, fstate_t *so, const fcoef_t *hc, const fcoef_t *ho,
+                           int xf, float w, float x) {
+    float y = f->hcur ? flt_tick(f->hc, sc, hc, x) : x;
+    if (xf) {
+        float a = f->hold ? flt_tick(f->ho, so, ho, x) : x;
+        y = a + (y - a) * w;
+    }
+    return y;
+}
+
 static void render_block(void *instance, int16_t *out_lr, int frames) {
     inst_t *s = (inst_t *)instance;
     if (!s) { memset(out_lr, 0, (size_t)frames * 4); return; }
@@ -1354,6 +1451,13 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
     float d_c = env_coef(s->val[P_DECAY] * 1000.0f);
     float r_c = env_coef(s->val[P_RELEASE] * 1000.0f);
     float sus = s->val[P_SUSTAIN];
+    float fa_ms = s->val[P_FATTACK] * 1000.0f;
+    float fa_inc = (fa_ms < 0.05f) ? 1.0f : 1.0f / (fa_ms * 0.001f * SR);
+    float fd_c = env_coef(s->val[P_FDECAY] * 1000.0f);
+    float fr_c = env_coef(s->val[P_FRELEASE] * 1000.0f);
+    float fsus = s->val[P_FSUSTAIN];
+    float famt = s->val[P_FENVAMT] * 6.0f;                 /* filter envelope: +-6 octaves on both cutoffs */
+    int fenv_on = fabsf(famt) > 1e-4f;
     float vol = s->val[P_VOLUME];
     float bend = powf(2.0f, s->bend_st / 12.0f);
     const float k_step = 1.0f / (KILL_MS * 0.001f * SR);
@@ -1373,7 +1477,27 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
         for (int k = 0; k < MAX_VOICES; k++)
             for (int c = 0; c < 2; c++) flt_reset(&s->voices[k].fs[s->fslot][c], FMODES[fm].eng == FE_BBD);
     }
-    if (s->fxf == FXF_LEN) cpu_cap(s, 0.0f, MAX_VOICES + 1);   /* a heavier mode sheds voices */
+
+    /* HP filter: the same crossfade on a mode change; bypassed (and reset when
+     * it comes back) while it would sit at 20 Hz. */
+    int hm = (int)s->val[P_HPMODE];
+    if (hm != s->hmode_cur && hm >= 0 && hm < N_HPMODES) {
+        s->hmode_old = s->hmode_cur;
+        s->hmode_cur = hm;
+        s->hslot ^= 1;
+        s->hxf = FXF_LEN;
+        for (int k = 0; k < MAX_VOICES; k++)
+            for (int c = 0; c < 2; c++) flt_reset(&s->voices[k].hs[s->hslot][c], 0);
+    }
+    int hp_cur = hp_active(s, s->hmode_cur), hp_old = s->hxf > 0 && hp_active(s, s->hmode_old);
+    int hp_on = hp_cur || hp_old;
+    if (hp_on && !s->hp_was)
+        for (int k = 0; k < MAX_VOICES; k++)
+            for (int sl = 0; sl < 2; sl++)
+                for (int c = 0; c < 2; c++) flt_reset(&s->voices[k].hs[sl][c], 0);
+    int hp_new = hp_on && !s->hp_was;
+    s->hp_was = hp_on;
+    if (s->fxf == FXF_LEN || s->hxf == FXF_LEN || hp_new) cpu_cap(s, 0.0f, MAX_VOICES + 1);   /* heavier filters shed voices */
 
     /* Arpeggiator: this block's steps, sample-accurate. Turning it on hands the
      * held keys over from the live voices; turning it off ends its notes. */
@@ -1406,6 +1530,19 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
     int slot = s->fslot, xfading = s->fxf > 0;
     float base_oct = LOG2_20 + s->val[P_CUTOFF] * LOG2_1000;
     float reso = s->val[P_RESO], kt = s->val[P_KEYTRACK], vcut = s->val[P_VELCUT];
+    const fmode_t *hmc = &FMODES[HP_FM[s->hmode_cur]], *hmo = &FMODES[HP_FM[s->hmode_old]];
+    int hslot = s->hslot, hxfading = s->hxf > 0;
+    float hp_oct = LOG2_20 + s->val[P_HPCUT] * LOG2_1000, hreso = s->val[P_HPRESO];
+
+    /* Pressure and mod wheel (Mod page). Arp notes follow the strongest held key. */
+    float at_cut = 4.0f * s->val[P_ATCUT], mw_cut = 4.0f * s->val[P_MWCUT];
+    float at_reso = s->val[P_ATRESO], at_drive = s->val[P_ATDRIVE], at_vol = s->val[P_ATVOL];
+    float key_press = 0.0f;
+    for (int n = 0; n < 128; n++) if (s->key_at[n] > key_press) key_press = s->key_at[n];
+    s->vib_ph += s->val[P_VIBRATE] * (float)frames / SR;
+    s->vib_ph -= floorf(s->vib_ph);
+    float lfo = sinf(6.2831853f * s->vib_ph);
+    float mw_vib = s->val[P_MWVIB] * s->mod, at_vib = s->val[P_ATVIB];
     int lpg_c = mc->eng == FE_LPG, lpg_o = xfading && mo->eng == FE_LPG;
 
     /* Drive goes into each circuit's own nonlinearities (filter.h), smoothed per block. */
@@ -1422,22 +1559,31 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
             float st = v->gl_step * (float)frames;
             v->gl = fabsf(v->gl) <= st ? 0.0f : v->gl - (v->gl > 0 ? st : -st);
         }
+        float press = v->tag ? key_press : v->at;
+        if (s->chan_at > press) press = s->chan_at;
+        float vdepth = mw_vib + at_vib * press;               /* vibrato, up to +-1 semitone */
+        if (vdepth > 0.0f) inc *= exp2f(vdepth * lfo * (1.0f / 12.0f));
         int stereo = z->ch == 2;
 
-        /* Per-voice cutoff: knob + keytrack + velocity, smoothed in octaves (~10 ms). */
-        float press = v->at > s->chan_at ? v->at : s->chan_at;
+        /* Per-voice cutoff: knob + keytrack + velocity + mod wheel + pressure,
+         * smoothed in octaves (~10 ms). The filter envelope adds on top. */
         float oct_t = base_oct + kt * (float)(v->n - 60) * (1.0f / 12.0f) + vcut * 4.0f * (v->vn - 1.0f)
-                    + 4.0f * s->mod + 2.0f * press;
+                    + mw_cut * s->mod + at_cut * press;
         if (!v->fc_init) { v->fc_oct = oct_t; v->fc_init = 1; }
         else v->fc_oct += 0.3f * (oct_t - v->fc_oct);
-        float fc = exp2f(v->fc_oct), pos = (v->fc_oct - LOG2_20) * (1.0f / LOG2_1000);
-        fcoef_t cc, co;
-        flt_coefs(mc, fc, reso, pos, s->drive_sm, &cc);
-        if (xfading) flt_coefs(mo, fc, reso, pos, s->drive_sm, &co);
+        fset_t fsx = { mc, mo, hmc, hmo, xfading, hp_cur, hp_old,
+                       clampf(reso + at_reso * press, 0.0f, 1.0f),
+                       clampf(s->drive_sm + at_drive * press, 0.0f, 1.0f), hreso };
+        fcoef_t cc, co, hc, ho;
+        voice_coefs(&fsx, v->fc_oct + famt * v->fenv, hp_oct + famt * v->fenv, &cc, &co, &hc, &ho);
         fstate_t *fl = &v->fs[slot][0], *fr = &v->fs[slot][1];
         fstate_t *ol = &v->fs[slot ^ 1][0], *orr = &v->fs[slot ^ 1][1];
+        fstate_t *hl = &v->hs[hslot][0], *hr = &v->hs[hslot][1];
+        fstate_t *hol = &v->hs[hslot ^ 1][0], *hor = &v->hs[hslot ^ 1][1];
         flt_guard(fl);
         if (stereo) flt_guard(fr);
+        if (hp_on) { flt_guard(hl); if (stereo) flt_guard(hr); }
+        float pg_step = ((1.0f - at_vol * (1.0f - press)) - v->pg) / (float)frames;
 
         for (int i = 0; i < frames; i++) {
             if (v->delay > 0) { v->delay--; continue; }       /* arp step later in this block */
@@ -1456,6 +1602,16 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
             }
             if (v->killing) { v->kill -= k_step; if (v->kill <= 0.0f) v->stage = ENV_OFF; }
             if (v->stage == ENV_OFF) break;
+
+            /* Filter envelope; with Env Amount on, both cutoffs follow it every 16 samples. */
+            switch (v->fstage) {
+            case ENV_A: v->fenv += fa_inc; if (v->fenv >= 1.0f) { v->fenv = 1.0f; v->fstage = ENV_D; } break;
+            case ENV_D: case ENV_S: v->fenv += fd_c * (fsus - v->fenv); break;
+            case ENV_R: v->fenv -= fr_c * v->fenv; break;
+            }
+            if (v->fenv < 1e-6f) v->fenv = 0.0f;
+            if (fenv_on && i && !(i & 15))
+                voice_coefs(&fsx, v->fc_oct + famt * v->fenv, hp_oct + famt * v->fenv, &cc, &co, &hc, &ho);
 
             /* LPG: the envelope lights a vactrol (fast on, slow and level-dependent off,
              * after Parker & D'Angelo); the cell sets tone and loudness, no VCA. */
@@ -1477,7 +1633,7 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
                 if (left < EDGE_FADE) g *= (float)(left > 0 ? left : 0) * (1.0f / EDGE_FADE);
             }
             float l = read_ch(z, v->ip, v->fr, 0, v->looping) * v->g;
-            float yl = flt_tick(mc, fl, &cc, l) * gc, yr;
+            float yl = flt_tick(mc, fl, &cc, l) * gc, yr = 0.0f;
             if (stereo) {
                 float r = read_ch(z, v->ip, v->fr, 1, v->looping) * v->g;
                 yr = flt_tick(mc, fr, &cc, r) * gc;
@@ -1493,8 +1649,15 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
                     float a = flt_tick(mo, ol, &co, l) * go;
                     yl = a + (yl - a) * w;
                 }
-                yr = yl;
             }
+            if (hp_on) {                                       /* HP filter, in series after the main one */
+                float hw = clampf((float)(FXF_LEN - s->hxf + i) * (1.0f / FXF_LEN), 0.0f, 1.0f);
+                yl = hp_run(&fsx, hl, hol, &hc, &ho, hxfading, hw, yl);
+                if (stereo) yr = hp_run(&fsx, hr, hor, &hc, &ho, hxfading, hw, yr);
+            }
+            if (!stereo) yr = yl;
+            g *= v->pg;
+            v->pg += pg_step;
             mixl[i] += yl * g * v->pl;
             mixr[i] += yr * g * v->pr;
 
@@ -1513,6 +1676,7 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
     }
 
     if (s->fxf > 0) s->fxf = s->fxf > frames ? s->fxf - frames : 0;
+    if (s->hxf > 0) s->hxf = s->hxf > frames ? s->hxf - frames : 0;
 
     for (int i = 0; i < frames; i++) {
         out_lr[i * 2]     = (int16_t)(softclip(mixl[i] * vol) * 32767.0f);
@@ -1543,6 +1707,8 @@ static int get_error(void *instance, char *buf, int len) {
 plugin_api_v2_t *move_plugin_init_v2(const host_api_v1_t *host) {
     g_host = host;
     for (int i = 0; i < N_FMODES; i++) FILTER_MODES[i] = FMODES[i].name;
+    for (int h = 0; h < N_HPMODES; h++)
+        for (int i = 0; i < N_FMODES; i++) if (!strcmp(FMODES[i].name, HP_MODES[h])) HP_FM[h] = i;
     for (int i = 0; i < N_ENVS; i++) ENV_NAMES[i] = ENVS[i].name;
     static plugin_api_v2_t api = {
         .api_version      = 2,

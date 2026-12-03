@@ -36,8 +36,16 @@
               "label": "Patch"
             },
             {
-              "level": "Sound",
-              "label": "Sound"
+              "level": "Filters",
+              "label": "Filters"
+            },
+            {
+              "level": "Envelopes",
+              "label": "Envelopes"
+            },
+            {
+              "level": "Mod",
+              "label": "Mod"
             },
             {
               "level": "Arp",
@@ -77,28 +85,76 @@
             "volume"
           ]
         },
-        "Sound": {
-          "name": "Sound",
-          "label": "Sound",
+        "Filters": {
+          "name": "Filters",
+          "label": "Filters",
           "knobs": [
             "cutoff",
             "reso",
             "drive",
             "flt_mode",
-            "attack",
-            "decay",
-            "sustain",
-            "release"
+            "hp_cutoff",
+            "hp_reso",
+            "flt_env",
+            "hp_mode"
           ],
           "params": [
             "cutoff",
             "reso",
             "drive",
             "flt_mode",
+            "hp_cutoff",
+            "hp_reso",
+            "flt_env",
+            "hp_mode"
+          ]
+        },
+        "Envelopes": {
+          "name": "Envelopes",
+          "label": "Envelopes",
+          "knobs": [
             "attack",
             "decay",
             "sustain",
-            "release"
+            "release",
+            "fenv_attack",
+            "fenv_decay",
+            "fenv_sustain",
+            "fenv_release"
+          ],
+          "params": [
+            "attack",
+            "decay",
+            "sustain",
+            "release",
+            "fenv_attack",
+            "fenv_decay",
+            "fenv_sustain",
+            "fenv_release"
+          ]
+        },
+        "Mod": {
+          "name": "Mod",
+          "label": "Mod",
+          "knobs": [
+            "at_cutoff",
+            "at_reso",
+            "at_drive",
+            "at_volume",
+            "at_vibrato",
+            "mw_cutoff",
+            "mw_vibrato",
+            "vib_rate"
+          ],
+          "params": [
+            "at_cutoff",
+            "at_reso",
+            "at_drive",
+            "at_volume",
+            "at_vibrato",
+            "mw_cutoff",
+            "mw_vibrato",
+            "vib_rate"
           ]
         },
         "Arp": {
@@ -363,6 +419,182 @@
         "viz": {
           "kind": "fader"
         }
+      },
+      {
+        "key": "hp_cutoff",
+        "name": "HP Cutoff",
+        "type": "float",
+        "min": 0,
+        "max": 1,
+        "step": 0.005,
+        "unit": "%",
+        "viz": {
+          "group": "hpf",
+          "role": "cutoff"
+        }
+      },
+      {
+        "key": "hp_reso",
+        "name": "HP Resonance",
+        "type": "float",
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+        "unit": "%",
+        "viz": {
+          "group": "hpf",
+          "role": "resonance"
+        }
+      },
+      {
+        "key": "flt_env",
+        "name": "Env Amount",
+        "type": "float",
+        "min": -1,
+        "max": 1,
+        "step": 0.01,
+        "unit": "%"
+      },
+      {
+        "key": "hp_mode",
+        "name": "HP Mode",
+        "type": "enum",
+        "options": [
+          "Off",
+          "HP 6",
+          "HP 12",
+          "Ladder HP",
+          "MS-20 HP"
+        ],
+        "viz": {
+          "group": "hpf",
+          "role": "mode",
+          "span": false
+        }
+      },
+      {
+        "key": "fenv_attack",
+        "name": "Flt Attack",
+        "type": "float",
+        "min": 0,
+        "max": 5,
+        "step": 0.01,
+        "unit": "sec",
+        "viz": {
+          "group": "fenv",
+          "role": "attack"
+        }
+      },
+      {
+        "key": "fenv_decay",
+        "name": "Flt Decay",
+        "type": "float",
+        "min": 0,
+        "max": 5,
+        "step": 0.01,
+        "unit": "sec",
+        "viz": {
+          "group": "fenv",
+          "role": "decay"
+        }
+      },
+      {
+        "key": "fenv_sustain",
+        "name": "Flt Sustain",
+        "type": "float",
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+        "unit": "%",
+        "viz": {
+          "group": "fenv",
+          "role": "sustain"
+        }
+      },
+      {
+        "key": "fenv_release",
+        "name": "Flt Release",
+        "type": "float",
+        "min": 0,
+        "max": 10,
+        "step": 0.01,
+        "unit": "sec",
+        "viz": {
+          "group": "fenv",
+          "role": "release"
+        }
+      },
+      {
+        "key": "at_cutoff",
+        "name": "Press>Cutoff",
+        "type": "float",
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+        "unit": "%"
+      },
+      {
+        "key": "at_reso",
+        "name": "Press>Reso",
+        "type": "float",
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+        "unit": "%"
+      },
+      {
+        "key": "at_drive",
+        "name": "Press>Drive",
+        "type": "float",
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+        "unit": "%"
+      },
+      {
+        "key": "at_volume",
+        "name": "Press>Volume",
+        "type": "float",
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+        "unit": "%"
+      },
+      {
+        "key": "at_vibrato",
+        "name": "Press>Vibrato",
+        "type": "float",
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+        "unit": "%"
+      },
+      {
+        "key": "mw_cutoff",
+        "name": "Mod>Cutoff",
+        "type": "float",
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+        "unit": "%"
+      },
+      {
+        "key": "mw_vibrato",
+        "name": "Mod>Vibrato",
+        "type": "float",
+        "min": 0,
+        "max": 1,
+        "step": 0.01,
+        "unit": "%"
+      },
+      {
+        "key": "vib_rate",
+        "name": "Vib Rate",
+        "type": "float",
+        "min": 0.5,
+        "max": 12,
+        "step": 0.1,
+        "unit": "Hz"
       },
       {
         "key": "arp",

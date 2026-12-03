@@ -119,6 +119,7 @@ static void build(arp_t *a, const arp_cfg_t *c) {
     int o[2 * ARP_MAX_NOTES + 2], blk[8];
     int nb = oct_blocks(c->octaves, c->octmode, blk);
     a->plen = 0;
+    a->bmode = c->mode; a->boct = c->octaves; a->boctmode = c->octmode;
     if (!a->nnote) return;
     if (c->mode == ARPM_CHORD) {                          /* one entry per octave block */
         for (int b = 0; b < nb; b++) a->pat[a->plen++] = (int16_t)(blk[b] << 8);
@@ -278,6 +279,15 @@ int arp_block(arp_t *a, const arp_cfg_t *c, double host_beat, float bpm, float s
     }
     a->synced = sync;
     double b1 = b0 + frames * bpf;
+
+    /* Live edits while it plays: a new Mode / Octaves / Oct Mode rebuilds the
+     * pattern in place; a new Rate restarts the grid at its next step (the
+     * step count was in the old rate's units). */
+    if (c->mode != a->bmode || c->octaves != a->boct || c->octmode != a->boctmode) a->dirty = 1;
+    if (L != a->last_L) {
+        if (a->run && a->last_L > 0.0) a->last_k = (long)ceil(b0 / L - 1e-9) - 1;
+        a->last_L = L;
+    }
 
     int want = c->on && a->nnote > 0;
     if (want && !a->run) {                                /* a run starts: pattern from the top */
