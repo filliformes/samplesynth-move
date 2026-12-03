@@ -22,7 +22,7 @@ Background, library facts and prior art: [docs/library-analysis.md](docs/library
 |---|---|---|
 | D1 | Storage tier | **Per synth**: the importer writes Full or Lite for each synth |
 | D2 | Patch defaults | **Preset's own settings** (from the `.adg`): vel→amp and bend range on every live patch change, the envelope while Envelope = Patch. The Neutral toggle was dropped (2026-12-03): on Samples From Mars it made no audible difference. |
-| D3 | Pages | Revised 2026-12-03 for simplicity: **Patch (root) + Filters + Envelopes + Mod + Arp + Play + Settings** (Sound split into Filters and Envelopes, Mod added, same day), 8 knobs each, **no menu-only params**. Drive is back (into each filter circuit's nonlinearity). Envelope preset knob as in Mello. Times are continuous seconds. Removed: Octave, Defaults, Fav Edit, Load on Synth, Arp Pattern, Ratchet count/chance pair. |
+| D3 | Pages | Revised 2026-12-03 for simplicity: **Patch (root) + Filters + Envelopes + Arp + Mod + Play + Settings** (Sound split into Filters and Envelopes, Mod added, same day), 8 knobs each, **no menu-only params**. Drive is back (into each filter circuit's nonlinearity). Envelope preset knob as in Mello. Times are continuous seconds. Removed: Octave, Defaults, Fav Edit, Load on Synth, Arp Pattern, Ratchet count/chance pair. |
 | D4 | Engine | In-house C sampler, reusing Mello's WAV loader and async-load pattern. No sfizz/xsynth, no LGPL. |
 
 ## 2. System overview
@@ -179,8 +179,8 @@ Every level has exactly 8 knobs and its menu lists the same 8 (no menu-only para
 | **root = Patch** | Synth, Patch, Cutoff, Resonance, Envelope, Attack, Release, Volume |
 | **Filters** | Cutoff, Resonance, Drive, Filter Mode, HP Cutoff, HP Resonance, Env Amount, HP Mode |
 | **Envelopes** | Attack, Decay, Sustain, Release, Flt Attack, Flt Decay, Flt Sustain, Flt Release |
-| **Mod** | Press>Cutoff, Press>Reso, Press>Drive, Press>Volume, Press>Vibrato, Mod>Cutoff, Mod>Vibrato, Vib Rate |
 | **Arp** | Arp, Mode, Rate, Octaves, Gate, Swing, Ratchet, Mutate |
+| **Mod** | Press>Cutoff, Press>Reso, Press>Drive, Press>Volume, Press>Vibrato, Mod>Cutoff, Mod>Vibrato, Vib Rate |
 | **Play** | Glide, Bend Range, Vel→Amp, Vel→Cutoff, Keytrack, Voices, Arp Oct Mode, Arp Velocity |
 | **Settings** | MIDI Ch, Fav, Add Fav, Remove Fav, Fav Up, Fav Down, Rescan, Cache |
 

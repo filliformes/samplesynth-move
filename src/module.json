@@ -44,12 +44,12 @@
               "label": "Envelopes"
             },
             {
-              "level": "Mod",
-              "label": "Mod"
-            },
-            {
               "level": "Arp",
               "label": "Arp"
+            },
+            {
+              "level": "Mod",
+              "label": "Mod"
             },
             {
               "level": "Play",
@@ -133,30 +133,6 @@
             "fenv_release"
           ]
         },
-        "Mod": {
-          "name": "Mod",
-          "label": "Mod",
-          "knobs": [
-            "at_cutoff",
-            "at_reso",
-            "at_drive",
-            "at_volume",
-            "at_vibrato",
-            "mw_cutoff",
-            "mw_vibrato",
-            "vib_rate"
-          ],
-          "params": [
-            "at_cutoff",
-            "at_reso",
-            "at_drive",
-            "at_volume",
-            "at_vibrato",
-            "mw_cutoff",
-            "mw_vibrato",
-            "vib_rate"
-          ]
-        },
         "Arp": {
           "name": "Arp",
           "label": "Arp",
@@ -179,6 +155,30 @@
             "arp_swing",
             "arp_ratchet",
             "arp_mutate"
+          ]
+        },
+        "Mod": {
+          "name": "Mod",
+          "label": "Mod",
+          "knobs": [
+            "at_cutoff",
+            "at_reso",
+            "at_drive",
+            "at_volume",
+            "at_vibrato",
+            "mw_cutoff",
+            "mw_vibrato",
+            "vib_rate"
+          ],
+          "params": [
+            "at_cutoff",
+            "at_reso",
+            "at_drive",
+            "at_volume",
+            "at_vibrato",
+            "mw_cutoff",
+            "mw_vibrato",
+            "vib_rate"
           ]
         },
         "Play": {

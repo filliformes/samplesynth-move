@@ -34,17 +34,6 @@
       ]
     },
     {
-      "title": "Mod",
-      "lines": [
-        "Pad pressure to Cutoff,",
-        " Reso, Drive, Volume,",
-        " Vibrato",
-        "Mod wheel to Cutoff,",
-        " Vibrato",
-        "Vib Rate: 0.5-12 Hz"
-      ]
-    },
-    {
       "title": "Arp",
       "lines": [
         "Arp: Off / On / Latch",
@@ -53,6 +42,17 @@
         "Octaves / Gate / Swing",
         "Ratchet / Mutate",
         "Edits apply live"
+      ]
+    },
+    {
+      "title": "Mod",
+      "lines": [
+        "Pad pressure to Cutoff,",
+        " Reso, Drive, Volume,",
+        " Vibrato",
+        "Mod wheel to Cutoff,",
+        " Vibrato",
+        "Vib Rate: 0.5-12 Hz"
       ]
     },
     {

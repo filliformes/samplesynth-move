@@ -45,8 +45,8 @@ libraries, under their own licenses.
 | Patch | Synth, Patch, Cutoff, Resonance, Envelope, Attack, Release, Volume |
 | Filters | Cutoff, Resonance, Drive, Filter Mode, HP Cutoff, HP Resonance, Env Amount, HP Mode |
 | Envelopes | Attack, Decay, Sustain, Release, Flt Attack, Flt Decay, Flt Sustain, Flt Release |
-| Mod | Press>Cutoff, Press>Reso, Press>Drive, Press>Volume, Press>Vibrato, Mod>Cutoff, Mod>Vibrato, Vib Rate |
 | Arp | Arp, Mode, Rate, Octaves, Gate, Swing, Ratchet, Mutate |
+| Mod | Press>Cutoff, Press>Reso, Press>Drive, Press>Volume, Press>Vibrato, Mod>Cutoff, Mod>Vibrato, Vib Rate |
 | Play | Glide, Bend Range, Vel>Amp, Vel>Cutoff, Keytrack, Voices, Arp Oct Mode, Arp Velocity |
 | Settings | MIDI Ch, Fav, Add Fav, Remove Fav, Fav Up, Fav Down, Rescan, Cache |
 

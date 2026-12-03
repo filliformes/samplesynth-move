@@ -1239,10 +1239,10 @@ static int build_chain_params(inst_t *s, char *buf, int len) {
 static const char *UI_HIERARCHY =
     "{\"modes\":null,\"pad_layout\":\"chromatic\",\"levels\":{"
     "\"root\":{\"name\":\"SampleSynth\",\"knobs\":" K_PATCH ","
-      "\"params\":[" LINK("Patch") "," LINK("Filters") "," LINK("Envelopes") "," LINK("Mod") ","
-                      LINK("Arp") "," LINK("Play") "," LINK("Settings") "]},"
+      "\"params\":[" LINK("Patch") "," LINK("Filters") "," LINK("Envelopes") "," LINK("Arp") ","
+                      LINK("Mod") "," LINK("Play") "," LINK("Settings") "]},"
     LEVEL("Patch", K_PATCH) "," LEVEL("Filters", K_FILTERS) "," LEVEL("Envelopes", K_ENVS) ","
-    LEVEL("Mod", K_MOD) "," LEVEL("Arp", K_ARP) "," LEVEL("Play", K_PLAY) "," LEVEL("Settings", K_SETTINGS)
+    LEVEL("Arp", K_ARP) "," LEVEL("Mod", K_MOD) "," LEVEL("Play", K_PLAY) "," LEVEL("Settings", K_SETTINGS)
     "}}";
 
 static int get_param(void *instance, const char *key, char *buf, int buf_len) {
