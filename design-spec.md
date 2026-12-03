@@ -146,7 +146,7 @@ Nonlinear engines run at **2×** through a polyphase IIR half-band (4+4 allpasse
 
 Changing mode crossfades over 10 ms (old and new filter both run for that window). `tests/harness.c test_filter` measures every mode: passband within 1 dB of Off at Drive 0 (TB-303/VCS3 trimmed), stopband, bounded output (peak < 8) under a fast full-range sweep with loud noise at reso 0/1 and Drive 0/1, the self-oscillation list (every circuit that oscillates in hardware rings here; TB-303, SEM and Sherman don't), DC, and cost.
 
-**Cost (x86 host, ns per sample per channel, -O2):** SVF family 20–35, LPG 5, comb/resonator 10–40, OTA ladders and IR3109 35–80, 2× SVFs and Sallen-Key 40–100, diode ladders and Sherman 100–160. To measure on the Move with `dist/device_test` (16 held voices, Drive on).
+**Measured on the Move (2026-12-03, `dist/device_test`, Drive on, avg render_block in µs of the 2902 µs block):** 16 voices: Off 216, LPG 294, Resonator 295, BBD Comb 321, Juno 412, LP 12 448, MS-20 592, Polivoks 630, Steiner 634, MS-20 OTA 709, Moog 809, OB-Xa 978, Wasp 1024, VCS3 1137, TB-303 1280, Sherman 1485. 32 voices: Off 474, Moog 1596, Wasp 2073, OB-Xa 2161, VCS3 2411, TB-303 2487, Sherman 2973 (over budget). The BBD comb clears its delay lazily (a fill counter, no memset on the audio thread); the diode ladder takes one warm-started Newton step per sample.
 
 ### 4.5 Arpeggiator (built in, before the voice allocator)
 - **Sync**: `host->get_beat_position()` when transport runs (phase-locked to Move), otherwise free-run at `host->get_bpm()`, fallback 120. Guard every host pointer.

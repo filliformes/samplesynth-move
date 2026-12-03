@@ -155,6 +155,7 @@ typedef struct {
     float os[32];                    /* half-band up/down allpass states */
     float comb[FLT_COMB_LEN];
     int   ci;
+    int   fill;                      /* samples written since the comb was reset (no memset on the audio thread) */
 } fstate_t;
 
 typedef struct {
@@ -191,7 +192,7 @@ static inline void flt_reset(fstate_t *s, int with_comb) {
     memset(s->z, 0, sizeof s->z);
     memset(s->os, 0, sizeof s->os);
     s->ci = 0;
-    if (with_comb) memset(s->comb, 0, sizeof s->comb);
+    if (with_comb) s->fill = 0;                  /* the delay reads silence until it has been written */
 }
 
 static inline float flt_G(float hz, float fs) { float g = tanf(FLT_PI * hz / fs); return g / (1.0f + g); }
@@ -486,7 +487,7 @@ static inline float diode_core(float *z, float x, const fcoef_t *c, const fmode_
     float a1 = h1 / D1, b1 = (s[0] + h1 * p1 * b2) / D1;
     float A = a1 * a2 * a3 * a4, B = ((b1 * a2 + b2) * a3 + b3) * a4 + b4;
     float i = z[8];
-    for (int it = 0; it < 2; it++) {
+    for (int it = 0; it < 1; it++) {                         /* warm start: one step suffices at 2x */
         float th = flt_tanh(e * (xe - kf * (A * i + B)));
         i -= (i - th) / (1.0f + (1.0f - th * th) * e * kf * A);
     }
@@ -584,10 +585,12 @@ static inline float bbd_core(fstate_t *s, float x, const fcoef_t *c) {
     float xm1 = s->comb[i0], x0 = s->comb[i1], x1 = s->comb[i2], x2 = s->comb[i3];
     float cc = (x1 - xm1) * 0.5f, v = x0 - x1, w = cc + v, a = w + v + (x2 - x0) * 0.5f, b = w + a;
     float d = ((a * t - b) * t + cc) * t + x0;                /* Hermite, flat across fractions */
+    if ((float)s->fill < c->delay + 3.0f) d = 0.0f;           /* not yet written since the reset */
     float bp, lp;
     svf_lin(&s->z[0], &s->z[1], d, c->a1, c->a2, c->a3, &bp, &lp);
     float y = x + c->fb * lp;
     s->comb[s->ci] = bbd_raffel(y) + FLT_DENORM;
+    if (s->fill < FLT_COMB_LEN) s->fill++;
     if (++s->ci >= FLT_COMB_LEN) s->ci = 0;
     return flt_hp1(&s->z[2], y, c->Gdc) * (1.0f - 0.45f * fabsf(c->fb));
 }

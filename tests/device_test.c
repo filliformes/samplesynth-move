@@ -173,6 +173,21 @@ int main(int argc, char **argv) {
         render(60, NULL, NULL);
     }
 
+    /* 32 voices (the Voices ceiling) on the heaviest modes. */
+    const char *heavy[] = { "Off", "Moog", "OB-Xa", "Wasp", "TB-303", "VCS3", "Sherman" };
+    api->set_param(inst, "voices", "32");
+    printf("\n32 held voices + Drive, avg / max render_block (us, budget 2902):\n");
+    for (int m = 0; m < (int)(sizeof heavy / sizeof heavy[0]); m++) {
+        api->set_param(inst, "flt_mode", heavy[m]);
+        for (int k = 0; k < 32; k++) midi(0x90, 30 + k * 2, 100);
+        render(20, NULL, NULL);
+        max_us = 0; sum_us = 0; n_blocks = 0;
+        render(345, NULL, NULL);
+        printf("  %-10s %6.0f / %6.0f\n", heavy[m], sum_us / n_blocks, max_us);
+        midi(0xB0, 123, 0);
+        render(60, NULL, NULL);
+    }
+
     api->destroy_instance(inst);
     printf("\n%d patches, %d problem(s), slowest load %.0f ms\n", patches, fails, worst_load * 1e3);
     return fails ? 2 : 0;
