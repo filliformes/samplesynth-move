@@ -381,6 +381,193 @@ static void test_engine(void) {
     printf("engine OK\n");
 }
 
+/* ── Play: arpeggiator, glide, favourites, missing patch ─────────────────── */
+
+static int log_since(inst_t *in, int from, uint8_t *out, int max) {
+    int n = 0;
+    for (int i = from; i < in->arp_nlog && n < max; i++) out[n++] = in->arp_log[i & 63];
+    return n;
+}
+
+static void keys(void *s, int on, const int *k, int n) {
+    for (int i = 0; i < n; i++) midi(s, on ? 0x90 : 0x80, k[i], on ? 100 : 0);
+}
+
+static void test_play(void) {
+    setenv("SAMPLESYNTH_ROOT", ROOT, 1);
+    remove("/tmp/sslib/favourites.json");
+    void *s = api->create_instance(".", "");
+    inst_t *in = (inst_t *)s;
+    api->set_param(s, "synth", "Test");
+    api->set_param(s, "patch", "Pad - Loop");
+    wait_patch(s, "Pad - Loop");
+    uint8_t got[64];
+    const int CEG[3] = { 60, 64, 67 };
+
+    /* Free-running (no host clock: 120 BPM), 1/16 = 5512.5 frames per step. */
+    api->set_param(s, "arp", "On");
+    api->set_param(s, "arp_mode", "Up");
+    api->set_param(s, "arp_rate", "1/16");
+    api->set_param(s, "arp_gate", "50");
+    keys(s, 1, CEG, 3);
+    int start = in->arp_nlog, step2_block = -1;
+    for (int b = 0; b < 345; b++) {                      /* 1 s */
+        int before = in->arp_nlog;
+        render(s, 1, NULL, NULL);
+        if (step2_block < 0 && before - start == 1 && in->arp_nlog - start == 2) step2_block = b;
+    }
+    int n = log_since(in, start, got, 64);
+    printf("arp Up 1/16, 1 s: %d steps:", n);
+    for (int i = 0; i < n; i++) printf(" %d", got[i]);
+    printf(" (step 2 in block %d)\n", step2_block);
+    assert(n == 9);
+    for (int i = 0; i < 9; i++) assert(got[i] == CEG[i % 3]);
+    assert(step2_block == 43);                           /* frame 5512 = block 43, offset 8 */
+    for (int k = 0; k < MAX_VOICES; k++)                 /* that voice started 8 frames in */
+        if (in->voices[k].tag && in->voices[k].note == 64 && in->voices[k].stage != ENV_OFF) assert(in->voices[k].delay == 0);
+
+    /* Keys up: the arp stops, its notes end. */
+    keys(s, 0, CEG, 3);
+    start = in->arp_nlog;
+    render(s, 200, NULL, NULL);
+    assert(in->arp_nlog == start && active_voices(s) == 0);
+
+    /* Two octaves, Up/Down octave mode. */
+    api->set_param(s, "arp_oct", "2");
+    keys(s, 1, CEG, 3);
+    start = in->arp_nlog;
+    render(s, 345 * 2, NULL, NULL);                      /* 2 s = 17 steps */
+    n = log_since(in, start, got, 64);
+    const int UP2[6] = { 60, 64, 67, 72, 76, 79 };
+    for (int i = 0; i < 6; i++) assert(got[i] == UP2[i]);
+    keys(s, 0, CEG, 3);
+    render(s, 100, NULL, NULL);
+    api->set_param(s, "arp_oct", "1");
+
+    /* Mutate replays the same variation for a given amount; ratchet adds hits. */
+    uint8_t m1[64], m2[64];
+    api->set_param(s, "arp_mutate", "60");
+    for (int pass = 0; pass < 2; pass++) {
+        keys(s, 1, CEG, 3);
+        start = in->arp_nlog;
+        render(s, 345, NULL, NULL);
+        log_since(in, start, pass ? m2 : m1, 64);
+        n = in->arp_nlog - start;
+        keys(s, 0, CEG, 3);
+        render(s, 100, NULL, NULL);
+    }
+    assert(!memcmp(m1, m2, n));
+    int differs = 0;
+    for (int i = 0; i < n; i++) differs |= m1[i] != CEG[i % 3];
+    printf("arp mutate 60%%: %d notes, varied %s\n", n, differs ? "yes" : "no");
+    assert(differs);
+    api->set_param(s, "arp_mutate", "0");
+    api->set_param(s, "arp_ratchet", "100");
+    keys(s, 1, CEG, 3);
+    start = in->arp_nlog;
+    render(s, 345, NULL, NULL);
+    int ratcheted = in->arp_nlog - start;
+    keys(s, 0, CEG, 3);
+    render(s, 100, NULL, NULL);
+    printf("arp ratchet 100%%: %d hits in 9 steps\n", ratcheted);
+    assert(ratcheted >= 18);
+    api->set_param(s, "arp_ratchet", "0");
+
+    /* Chord: every held note on each step. */
+    api->set_param(s, "arp_mode", "Chord");
+    keys(s, 1, CEG, 3);
+    start = in->arp_nlog;
+    render(s, 345, NULL, NULL);
+    assert(in->arp_nlog - start == 27);
+    keys(s, 0, CEG, 3);
+    render(s, 100, NULL, NULL);
+    api->set_param(s, "arp_mode", "Up");
+
+    /* Latch: the chord keeps playing after release; a new chord replaces it. */
+    api->set_param(s, "arp", "Latch");
+    keys(s, 1, CEG, 3);
+    keys(s, 0, CEG, 3);
+    start = in->arp_nlog;
+    render(s, 345, NULL, NULL);
+    assert(in->arp_nlog - start == 9);
+    midi(s, 0x90, 62, 100);
+    midi(s, 0x80, 62, 0);
+    render(s, 50, NULL, NULL);
+    start = in->arp_nlog;
+    render(s, 200, NULL, NULL);
+    n = log_since(in, start, got, 64);
+    for (int i = 0; i < n; i++) assert(got[i] == 62);
+    api->set_param(s, "arp", "Off");                     /* off: the latched notes end */
+    render(s, 200, NULL, NULL);
+    assert(active_voices(s) == 0);
+    midi(s, 0x90, 60, 100);                              /* and keys play directly again */
+    render(s, 4, NULL, NULL);
+    assert(active_voices(s) == 1 && !in->voices[0].tag);
+    midi(s, 0x80, 60, 0);
+    render(s, 100, NULL, NULL);
+    printf("arp latch / chord / off OK\n");
+
+    /* Glide: the next note starts an octave away and slides in Glide seconds. */
+    api->set_param(s, "glide", "0.1");
+    midi(s, 0x90, 60, 100);
+    midi(s, 0x80, 60, 0);
+    midi(s, 0x90, 72, 100);
+    voice_t *gv = NULL;
+    for (int k = 0; k < MAX_VOICES; k++) if (in->voices[k].note == 72 && in->voices[k].stage != ENV_OFF) gv = &in->voices[k];
+    assert(gv && fabsf(gv->gl + 12.0f) < 1e-4f);
+    render(s, 17, NULL, NULL);                           /* 49 ms: about halfway */
+    printf("glide: -12 st, after 49 ms %.2f st\n", gv->gl);
+    assert(gv->gl < -4.0f && gv->gl > -8.0f);
+    render(s, 30, NULL, NULL);
+    assert(gv->gl == 0.0f);
+    midi(s, 0x80, 72, 0);
+    api->set_param(s, "glide", "0");
+
+    /* Favourites: add, label, load, reorder, remove; the file outlives the instance. */
+    api->set_param(s, "patch", "Keys - Sine");
+    wait_patch(s, "Keys - Sine");
+    api->set_param(s, "add_fav", "1");
+    api->set_param(s, "patch", "Pad - Loop");
+    wait_patch(s, "Pad - Loop");
+    api->set_param(s, "add_fav", "1");
+    api->set_param(s, "add_fav", "1");                   /* already there: selected, not doubled */
+    api->get_param(s, "fav", big, sizeof big);
+    printf("favourites: '%s' / '%s' / '%s'\n", in->fav_label[0], in->fav_label[1], in->fav_label[2]);
+    assert(!strcmp(big, "02 Test Loop") && !strcmp(in->fav_label[0], "01 Test Sine") && !strcmp(in->fav_label[2], "03 --"));
+    api->set_param(s, "fav", "01 Test Sine");            /* turning Fav loads it */
+    wait_patch(s, "Keys - Sine");
+    api->set_param(s, "fav_down", "1");                  /* Sine moves to slot 2, selection follows */
+    assert(in->cur_fav == 1 && !strcmp(in->fav_label[0], "01 Test Loop") && !strcmp(in->fav_label[1], "02 Test Sine"));
+    api->set_param(s, "fav_up", "1");
+    assert(in->cur_fav == 0 && !strcmp(in->fav_label[0], "01 Test Sine"));
+    api->set_param(s, "fav_remove", "1");                /* Loop moves up into slot 1 */
+    assert(!strcmp(in->fav_label[0], "01 Test Loop") && !strcmp(in->fav_label[1], "02 --"));
+    api->set_param(s, "patch", "Lead - Stereo");
+    wait_patch(s, "Lead - Stereo");
+    api->set_param(s, "add_fav", "1");
+    api->get_param(s, "chain_params", big, sizeof big);
+    assert(strstr(big, "\"02 Test Stereo\""));
+    api->destroy_instance(s);
+
+    s = api->create_instance(".", "");
+    in = (inst_t *)s;
+    printf("favourites after reload: '%s' / '%s'\n", in->fav_label[0], in->fav_label[1]);
+    assert(!strcmp(in->fav_label[0], "01 Test Loop") && !strcmp(in->fav_label[1], "02 Test Stereo"));
+
+    /* A saved patch missing from the library: first patch of the synth, reported. */
+    api->set_param(s, "state", "{\"synth\":\"Test\",\"patch\":\"Gone - Away\",\"volume\":\"0.5\"}");
+    wait_patch(s, "Keys - Sine");
+    char err[160];
+    assert(api->get_error(s, err, sizeof err) > 0);
+    printf("missing patch: '%s'\n", err);
+    assert(!strcmp(err, "Missing: Gone - Away"));
+    api->set_param(s, "patch", "Pad - Loop");            /* a live choice clears it */
+    wait_patch(s, "Pad - Loop");
+    assert(api->get_error(s, err, sizeof err) == 0);
+    api->destroy_instance(s);
+    printf("play OK\n");
+}
+
 static void test_no_library(void) {
     setenv("SAMPLESYNTH_ROOT", "/tmp/does-not-exist", 1);
     void *s = api->create_instance(".", "");
@@ -621,6 +808,7 @@ int main(int argc, char **argv) {
     test_params();
     test_no_library();
     test_engine();
+    test_play();
     test_filter();
     printf("selftest OK\n");
     return 0;

@@ -86,11 +86,12 @@ python tools/sfm_import.py --out <out> --reindex
 - Per-patch **auto level match**: RMS measured at import time (stored in index), and a gain trim makes patches comparable.
 
 ### 4.2 Voices
-- Polyphony **16** (Settings: 4–32), oldest-voice steal with a 3 ms fade. Mono mode with legato Glide (Settings).
+- Polyphony **16** (Play page: 4–32), oldest-voice steal with a 5 ms fade, plus the CPU voice cap (§4.4).
+- **Glide** (Play page, 0–2 s): polyphonic portamento. Each new note starts at the pitch of the last note played (live or arp) and slides to its own in constant time. No mono mode.
 - Playback: per-voice fractional read position, **cubic Hermite** interpolation, rate = `2^((note − root + tune + bend)/12)`.
 - **Loops**: forward loop with crossfade, using the `.adg` points. When a zone has no loop, play to the end with a 256-sample edge fade (Multisampler's EOF-click fix).
 - Velocity layers chosen per note-on. Velocity → amp (Settings amount).
-- Pitch bend (±2 default, Settings 0–12), mod wheel → filter cutoff, aftertouch → cutoff (Settings).
+- Pitch bend (±2 default, Play page 0–12). **Mod wheel** (CC 1) opens the cutoff up to +4 octaves; **aftertouch** up to +2 octaves, per voice from Move's pad pressure (poly aftertouch) or for all voices from channel pressure (whichever is higher). Fixed amounts: no page has room for depth knobs.
 
 ### 4.3 Amp envelope
 Linear-attack, exponential decay/release ADSR per voice. Attack (0–5 s), Decay (0–5 s), Release (0–10 s) and Glide (0–2 s) are **continuous floats in seconds** (unit `sec`, step 0.01, as in Mello); the host maps them linearly. Sustain 0–100 %.
@@ -148,17 +149,20 @@ Changing mode crossfades over 10 ms (old and new filter both run for that window
 
 **Measured on the Move (2026-12-03, `dist/device_test`, Drive on, avg render_block in µs of the 2902 µs block):** 16 voices: Off 216, LPG 294, Resonator 295, BBD Comb 321, Juno 412, LP 12 448, MS-20 592, Polivoks 630, Steiner 634, MS-20 OTA 709, Moog 809, OB-Xa 978, Wasp 1024, VCS3 1137, TB-303 1280, Sherman 1485. 32 voices before the cap: Off 474, Moog 1596, Wasp 2073, OB-Xa 2161, VCS3 2411, TB-303 2487, Sherman 2973 (over budget); with the cap: Moog 1168, OB-Xa 1225, Wasp 1200, TB-303 1265, VCS3 1230, Sherman 1354. **CPU voice cap** (chosen 2026-12-03): every mode carries its measured cost (`cost` in filter.h, µs per channel per block); a voice costs 13.5 µs plus its channels × that cost. The allocator fades out the oldest voice whenever a new note would take the synth past **1300 µs** (its share of the block) or past Voices, and a switch to a heavier mode sheds voices the same way. So Off, LP 12, LPG and the cheap modes keep all 32 voices, while Sherman holds 14 mono voices, TB-303 16, OB-Xa 21 and Moog 25 (half that for stereo zones). The BBD comb clears its delay lazily (a fill counter, no memset on the audio thread); the diode ladder takes one warm-started Newton step per sample.
 
-### 4.5 Arpeggiator (built in, before the voice allocator)
-- **Sync**: `host->get_beat_position()` when transport runs (phase-locked to Move), otherwise free-run at `host->get_bpm()`, fallback 120. Guard every host pointer.
+### 4.5 Arpeggiator (built in, before the voice allocator), `src/dsp/arp.c`
+- **Sample-accurate**: each block, the arp returns the note events inside it with frame offsets; a voice starts (and an arp note releases) at that frame. Arp notes carry their own id, so a key release never cuts them and a gate past the next step (Gate > 100 %) overlaps cleanly.
+- Keys always reach the arp, even while it is Off, so turning it on mid-chord starts it at once (the live voices hand over). Turning it Off ends its notes; keys then play directly again.
+- **Sync**: `host->get_beat_position()` when transport runs (steps land on Move's grid, so the first step waits for the next grid point), otherwise free-run at `host->get_bpm()` (fallback 120) starting on the first key. A transport jump or a clock-source change resets the grid and ends pending notes. Guard every host pointer.
 - **Arp**: Off / On / Latch. Latch holds the chord until a new chord is played after all keys are released.
 - **Modes (14)**: Up, Down, UpDown, DownUp, Up&Down (ends repeated), Converge, Diverge, Con/Div, Pinky Up, Thumb Up, As Played, Random, Random Walk, Chord.
 - **Rate**: the 18-division table (1/1 to 1/32, with triplets and dotted).
-- **Octaves**: 1–4, plus Arp Oct Mode (Play page): Up, Down, Up/Down.
+- **Octaves**: 1–4, plus Arp Oct Mode (Play page): Up, Down, Up/Down (the octave blocks of the pattern play in that order). Chord mode steps through the octaves with the whole chord.
 - **Gate**: 5–150 % (above 100 % = legato overlap).
 - **Swing**: 50–75 %.
-- **Mutate** (MiniFreak-style, 0–100 %): per-step probability of octave jump, repeat previous, skip, swap with next, or ±fifth. Seeded RNG, so a given setting replays the same mutation until changed.
+- **Mutate** (MiniFreak-style, 0–100 %): per-step probability of octave jump, repeat previous, skip (a rest), swap with next, or ±fifth. Hashed from the step's position in the pattern and the amount, so a given setting replays the same variation every cycle until changed. Ratchet is hashed the same way.
 - **Ratchet** (one knob, 0–100 %): the chance a step repeats. Up to 50 % a ratcheted step plays twice; above that it plays 2, 3 or 4 times, denser as the knob rises.
-- **Arp Velocity** (Play page): As Played / Fixed 100 / Accent pattern.
+- **Arp Velocity** (Play page): Played / Fixed (100) / Accent (127, 80, 105, 80 over four steps).
+- Random picks from the whole octave-expanded set each step; Rnd Walk moves one step up or down through it.
 
 ## 5. UI (Shadow UI `ui_hierarchy`, served by `get_param("ui_hierarchy")` too)
 
@@ -181,8 +185,8 @@ Every level has exactly 8 knobs and its menu lists the same 8 (no menu-only para
 
 ## 6. Persistence
 - **Per Move Set** (`get_param/set_param("state")`, whitespace-tolerant JSON): synth, patch dir, every knob, arp settings, MIDI channel. Opening a Set reloads its patch: this is how a different synth per song comes back without browsing.
-- **Global**: `favourites.json` (32 slots of `{synth, patch_dir}`) in the data folder, written on change via write-temp-then-rename.
-- If a saved patch is missing (library changed), fall back to the first patch of the same synth, then the first patch overall, and show `Missing: <name>` in Patch Info.
+- **Global**: `favourites.json` (32 slots of `{slot, synth, patch}` folder names) in the data folder. Read at create; the triggers edit the list on the audio thread under a seqlock, and the worker writes the file (temp, then rename), with a final flush at destroy. Labels read `01 Junos Polar Pads` (slot, synth, patch name without its category), `NN --` when empty. Add Fav selects the patch's slot if it is already there; Remove Fav closes the gap; Fav Up/Down move the selected favourite and the selection follows it.
+- If a saved patch is missing (library changed), fall back to the first patch of the same synth, then the first patch overall, and report `Missing: <name>` through `get_error` until the next live Synth/Patch/Fav choice.
 
 ## 7. Budgets
 - **CPU**: 16 voices × (Hermite + SVF/ladder + ADSR) at 44.1 kHz / 128 frames. Comfortably under the A72 budget; the 2× diode ladders and Sherman are the heavy modes, so measure them on the device.

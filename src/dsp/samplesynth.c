@@ -8,9 +8,11 @@
  * Engine: the library index (index.json) is read at create. Patches load on a
  * worker thread into a RAM cache (LRU, Settings > Cache) and render_block swaps
  * them in with a trylock. Voices play 16-bit zones with cubic Hermite
- * interpolation, crossfaded loops, a per-voice 31-mode analog-modelled filter
- * (filter.h) with a Drive stage in front, and ADSR with named envelope
- * presets. Arp: next.
+ * interpolation, crossfaded loops, a per-voice 36-mode circuit-modelled filter
+ * (filter.h, Drive inside each circuit), ADSR with named envelope presets,
+ * polyphonic glide, mod wheel / aftertouch to cutoff, a built-in arpeggiator
+ * (arp.c, sample-accurate, synced to Move's transport) and 32 global
+ * favourites (favourites.json, written by the worker).
  *
  * Threads: create/destroy/state restore run on the host loader thread;
  * on_midi, render_block and live set/get_param on the audio callback (no
@@ -40,6 +42,7 @@
 #include "library.h"
 #include "patch.h"
 #include "filter.h"
+#include "arp.h"
 
 #define SR          44100.0f
 #define MAX_VOICES  32
@@ -230,6 +233,11 @@ typedef struct {
     float fc_oct;                /* smoothed cutoff, log2 Hz */
     int   fc_init;
     float vac;                   /* LPG vactrol state */
+    float gl, gl_step;           /* glide: pitch offset in semitones, falling to 0 */
+    float at;                    /* poly aftertouch 0..1 */
+    uint32_t tag;                /* arp note id (0 = played live) */
+    int   delay;                 /* frames before the voice starts (arp steps inside a block) */
+    int   rel_at;                /* frame of this block where the voice releases, -1 none */
     uint32_t age;
     fstate_t fs[2][2];           /* [filter slot][channel]; two slots for the mode crossfade */
 } voice_t;
@@ -253,9 +261,22 @@ typedef struct {
     int    last_req;                 /* synth<<8 | patch of the last request, -1 none */
     int    restoring;                /* set_param("state") in progress */
 
-    /* Favourites (favourites.json: next step) */
+    /* Favourites: audio thread edits under a seqlock, the worker writes the file */
+    char fav_syn[N_FAVS][LIB_NAME_LEN];
+    char fav_pat[N_FAVS][LIB_NAME_LEN];
     char fav_label[N_FAVS][NAME_LEN];
     int  cur_fav;
+    int  fav_seq;                    /* atomic: odd while the audio thread edits */
+    int  fav_dirty;                  /* atomic: the worker should write favourites.json */
+    char missing[160];               /* "Missing: ..." after a state restore fell back */
+
+    /* Play */
+    arp_t    arp;
+    int      arp_was;                /* Arp param last block */
+    float    mod, chan_at;           /* mod wheel, channel pressure 0..1 */
+    int      last_note;              /* glide source, -1 none */
+    uint8_t  arp_log[64];            /* last arp notes (tests) */
+    int      arp_nlog;
 
     /* Worker <-> audio */
     pthread_t       th;
@@ -368,8 +389,109 @@ static int dyn_find(const inst_t *s, int p, const char *val) {
     return (idx >= 0 && idx < n) ? idx : -1;
 }
 
+/* ── Favourites ──────────────────────────────────────────────────────────── */
+
+static int synth_by_dir(const lib_t *l, const char *dir) {
+    if (!l) return -1;
+    for (int i = 0; i < l->n_synths; i++) if (!strcmp(l->synths[i].dir, dir)) return i;
+    return -1;
+}
+
+static int patch_by_dir(const lib_synth_t *sy, const char *dir) {
+    for (int i = 0; sy && i < sy->n_patches; i++) if (!strcmp(sy->patches[i].dir, dir)) return i;
+    return -1;
+}
+
+/* "01 Junos Polar Pads": slot, synth name, patch name (category dropped). */
+static void fav_relabel(inst_t *s, int i) {
+    if (!s->fav_syn[i][0]) { snprintf(s->fav_label[i], NAME_LEN, "%02d --", i + 1); return; }
+    const lib_t *l = s->lib;
+    int si = synth_by_dir(l, s->fav_syn[i]);
+    const char *sn = si >= 0 ? l->synths[si].name : s->fav_syn[i];
+    const char *pn = s->fav_pat[i];
+    int pi = si >= 0 ? patch_by_dir(&l->synths[si], pn) : -1;
+    if (pi >= 0 && l->synths[si].patches[pi].name[0]) pn = l->synths[si].patches[pi].name;
+    else { const char *d = strstr(pn, " - "); if (d) pn = d + 3; }
+    snprintf(s->fav_label[i], NAME_LEN, "%02d %.24s %.34s", (i + 1) % 100, sn, pn);
+}
+
+static void fav_relabel_all(inst_t *s) { for (int i = 0; i < N_FAVS; i++) fav_relabel(s, i); }
+
+/* Audio-thread edits bracket themselves so the worker never copies a torn list. */
+static void fav_begin(inst_t *s) { __atomic_add_fetch(&s->fav_seq, 1, __ATOMIC_ACQ_REL); }
+static void fav_end(inst_t *s) {
+    __atomic_add_fetch(&s->fav_seq, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&s->fav_dirty, 1, __ATOMIC_RELEASE);
+    sem_post(&s->sem);
+}
+
+static int st_get(const char *j, const char *k, char *out, int n);
+
+/* Loader thread (create): read favourites.json. */
+static void favs_load(inst_t *s) {
+    char path[300];
+    snprintf(path, sizeof path, "%s/favourites.json", s->root);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    enum { FAV_FILE_MAX = 16384 };
+    char *buf = malloc(FAV_FILE_MAX);                     /* loader thread: heap is fine */
+    if (!buf) { fclose(f); return; }
+    size_t n = fread(buf, 1, FAV_FILE_MAX - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    const char *p = buf;
+    for (int i = 0; i < N_FAVS; i++) {
+        p = strchr(p, '{');
+        if (!p) break;
+        p++;
+        const char *end = strchr(p, '}');
+        if (!end) break;
+        char obj[2 * LIB_NAME_LEN + 64];
+        int len = (int)(end - p) < (int)sizeof obj - 1 ? (int)(end - p) : (int)sizeof obj - 1;
+        memcpy(obj, p, len);
+        obj[len] = 0;
+        if (!st_get(obj, "synth", s->fav_syn[i], LIB_NAME_LEN)) s->fav_syn[i][0] = 0;
+        if (!st_get(obj, "patch", s->fav_pat[i], LIB_NAME_LEN)) s->fav_pat[i][0] = 0;
+        if (!s->fav_pat[i][0]) s->fav_syn[i][0] = 0;
+        p = end + 1;
+    }
+    free(buf);
+}
+
+/* Worker: write favourites.json (temp file, then rename) from a consistent copy. */
+static void favs_save(inst_t *s) {
+    char (*syn)[LIB_NAME_LEN] = malloc(sizeof s->fav_syn), (*pat)[LIB_NAME_LEN] = malloc(sizeof s->fav_pat);
+    if (!syn || !pat) { free(syn); free(pat); return; }
+    for (int tries = 0; tries < 50; tries++) {
+        int a = __atomic_load_n(&s->fav_seq, __ATOMIC_ACQUIRE);
+        if (a & 1) { struct timespec ts = { 0, 1000000 }; nanosleep(&ts, NULL); continue; }
+        memcpy(syn, s->fav_syn, sizeof s->fav_syn);
+        memcpy(pat, s->fav_pat, sizeof s->fav_pat);
+        if (__atomic_load_n(&s->fav_seq, __ATOMIC_ACQUIRE) == a) break;
+    }
+    char path[300], tmp[310];
+    snprintf(path, sizeof path, "%s/favourites.json", s->root);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { free(syn); free(pat); return; }
+    fprintf(f, "{\"favourites\":[\n");
+    for (int i = 0; i < N_FAVS; i++) {
+        char es[2 * LIB_NAME_LEN + 2], ep[2 * LIB_NAME_LEN + 2];
+        json_esc(es, sizeof es, syn[i][0] ? syn[i] : "");
+        json_esc(ep, sizeof ep, syn[i][0] ? pat[i] : "");
+        fprintf(f, "  {\"slot\":%d,\"synth\":\"%s\",\"patch\":\"%s\"}%s\n", i + 1, es, ep, i < N_FAVS - 1 ? "," : "");
+    }
+    fprintf(f, "]}\n");
+    int ok = fflush(f) == 0;
+    ok &= fclose(f) == 0;
+    if (ok) rename(tmp, path); else remove(tmp);
+    free(syn);
+    free(pat);
+}
+
 static void favs_init(inst_t *s) {
-    for (int i = 0; i < N_FAVS; i++) snprintf(s->fav_label[i], NAME_LEN, "%02d --", i + 1);
+    memset(s->fav_syn, 0, sizeof s->fav_syn);
+    memset(s->fav_pat, 0, sizeof s->fav_pat);
     s->cur_fav = 0;
 }
 
@@ -544,6 +666,7 @@ static void *worker_main(void *arg) {
             }
         }
         worker_free_retired(s, 0);
+        if (__atomic_exchange_n(&s->fav_dirty, 0, __ATOMIC_ACQ_REL)) favs_save(s);
 
         int gen = __atomic_load_n(&s->req_gen, __ATOMIC_ACQUIRE);
         if (gen != done_gen) {
@@ -567,8 +690,12 @@ static void *create_instance(const char *module_dir, const char *json_defaults) 
     s->cache_sel = (int)s->val[P_CACHE];
     s->fmode_cur = s->fmode_old = (int)s->val[P_FMODE];
     favs_init(s);
+    arp_init(&s->arp);
+    s->last_note = -1;
 
     s->lib = lib_load(s->root);          /* loader thread: file I/O is fine here */
+    favs_load(s);
+    fav_relabel_all(s);
     pthread_mutex_init(&s->mu, NULL);
     sem_init(&s->sem, 0, 0);
     s->th_ok = pthread_create(&s->th, NULL, worker_main, s) == 0;
@@ -582,6 +709,7 @@ static void destroy_instance(void *instance) {
     __atomic_store_n(&s->quit, 1, __ATOMIC_RELEASE);
     sem_post(&s->sem);
     if (s->th_ok) pthread_join(s->th, NULL);
+    if (__atomic_exchange_n(&s->fav_dirty, 0, __ATOMIC_ACQ_REL)) favs_save(s);   /* final flush */
     worker_free_retired(s, 1);
     for (int i = 0; i < CACHE_MAX; i++) patch_free(s->cache[i].p);   /* includes cur/prev/pending */
     free(s->pending_lib);
@@ -645,7 +773,9 @@ static voice_t *alloc_voice(inst_t *s, int nch) {
 
 static void note_off(inst_t *s, int note);
 
-static void note_on(inst_t *s, int note, int vel) {
+/* tag 0 = played live (a retrigger releases the same key); arp notes carry
+ * their own tag and start `delay` frames into the block. */
+static void note_on_at(inst_t *s, int note, int vel, int delay, uint32_t tag) {
     const patch_t *p = s->cur;
     if (!p || !p->n_zones) return;
     int n = note;
@@ -653,7 +783,7 @@ static void note_on(inst_t *s, int note, int vel) {
     const zone_t *z = patch_find_zone(p, n, vel);
     if (!z) return;
 
-    note_off(s, note);                                     /* retrigger: release the old one */
+    if (!tag) note_off(s, note);                           /* retrigger: release the old one */
     voice_t *v = alloc_voice(s, z->ch);
     if (!v) return;
 
@@ -686,21 +816,51 @@ static void note_on(inst_t *s, int note, int vel) {
     v->killing = 0;
     v->stage = ENV_A;
     v->age = ++s->age_counter;
+    v->tag = tag;
+    v->delay = delay;
+    v->rel_at = -1;
+    v->at = 0.0f;
+    /* Glide: from the last note played, over Glide seconds (constant time). */
+    float gt = s->val[P_GLIDE];
+    v->gl = 0.0f; v->gl_step = 0.0f;
+    if (gt > 0.001f && s->last_note >= 0 && s->last_note != n) {
+        v->gl = (float)(s->last_note - n);
+        v->gl_step = fabsf(v->gl) / (gt * SR);
+    }
+    s->last_note = n;
+}
+
+static void note_on(inst_t *s, int note, int vel) { note_on_at(s, note, vel, 0, 0); }
+
+static void voice_release(voice_t *v) {
+    if (v->stage == ENV_OFF || v->stage == ENV_R) return;
+    v->stage = ENV_R;
+    if (v->z && v->z->loop_mode == LOOP_SUSTAIN) v->looping = 0;   /* play the tail */
 }
 
 static void note_off(inst_t *s, int note) {
     for (int i = 0; i < MAX_VOICES; i++) {
         voice_t *v = &s->voices[i];
-        if (v->note == note && v->stage != ENV_OFF && v->stage != ENV_R) {
-            v->stage = ENV_R;
-            if (v->z && v->z->loop_mode == LOOP_SUSTAIN) v->looping = 0;   /* play the tail */
-        }
+        if (v->note == note && !v->tag) voice_release(v);
+    }
+}
+
+/* Arp note-off: the voice with this tag releases `off` frames into the block. */
+static void release_tag(inst_t *s, uint32_t tag, int off) {
+    for (int i = 0; i < MAX_VOICES; i++) {
+        voice_t *v = &s->voices[i];
+        if (v->tag != tag || v->stage == ENV_OFF || v->stage == ENV_R) continue;
+        if (off <= 0 && v->delay <= 0) voice_release(v);
+        else v->rel_at = off;
     }
 }
 
 static void all_release(inst_t *s) {
-    for (int i = 0; i < MAX_VOICES; i++)
-        if (s->voices[i].stage != ENV_OFF) note_off(s, s->voices[i].note);
+    for (int i = 0; i < MAX_VOICES; i++) voice_release(&s->voices[i]);
+}
+
+static void live_release(inst_t *s) {                      /* voices played directly (not the arp) */
+    for (int i = 0; i < MAX_VOICES; i++) if (!s->voices[i].tag) voice_release(&s->voices[i]);
 }
 
 static void on_midi(void *instance, const uint8_t *msg, int len, int source) {
@@ -714,12 +874,25 @@ static void on_midi(void *instance, const uint8_t *msg, int len, int source) {
     if (len < 2) return;
     uint8_t d1 = msg[1], d2 = (len > 2) ? msg[2] : 0;
 
-    if (st == 0x90 && d2 > 0)                   note_on(s, d1, d2);
-    else if (st == 0x80 || (st == 0x90 && !d2)) note_off(s, d1);
-    else if (st == 0xE0) {
+    int arp = (int)s->val[P_ARP], latch = arp == 2;
+    if (st == 0x90 && d2 > 0) {                 /* keys always reach the arp, so it can start mid-chord */
+        arp_key(&s->arp, d1, d2, latch);
+        if (!arp) note_on(s, d1, d2);
+    } else if (st == 0x80 || (st == 0x90 && !d2)) {
+        arp_key(&s->arp, d1, 0, latch);
+        if (!arp) note_off(s, d1);
+    } else if (st == 0xE0) {
         int bend = ((int)d2 << 7) | d1;
         s->bend_st = (bend - 8192) / 8192.0f * s->val[P_BEND];
+    } else if (st == 0xB0 && d1 == 1) {         /* mod wheel: cutoff up to +4 octaves */
+        s->mod = d2 / 127.0f;
+    } else if (st == 0xD0) {                    /* channel pressure: cutoff up to +2 octaves */
+        s->chan_at = d1 / 127.0f;
+    } else if (st == 0xA0) {                    /* poly aftertouch (Move pads), per voice */
+        for (int i = 0; i < MAX_VOICES; i++)
+            if (s->voices[i].note == d1 && s->voices[i].stage != ENV_OFF && !s->voices[i].tag) s->voices[i].at = d2 / 127.0f;
     } else if (st == 0xB0 && (d1 == 120 || d1 == 123)) {
+        arp_clear(&s->arp);
         all_release(s);
     }
 }
@@ -727,8 +900,47 @@ static void on_midi(void *instance, const uint8_t *msg, int len, int source) {
 /* ── Parameters ──────────────────────────────────────────────────────────── */
 
 static void fire_trigger(inst_t *s, int p) {
-    if (p == P_RESCAN) request_rescan(s);
-    /* Favourites triggers: next step (favourites.json). */
+    if (p == P_RESCAN) { request_rescan(s); return; }
+    int c = s->cur_fav;
+    if (p == P_ADD_FAV) {                       /* the playing patch, into the first empty slot */
+        const lib_synth_t *sy = cur_syn(s);
+        if (!sy || !sy->n_patches) return;
+        const char *pd = sy->patches[cur_patch_idx(s)].dir;
+        int slot = -1;
+        for (int i = 0; i < N_FAVS && slot < 0; i++)
+            if (!strcmp(s->fav_syn[i], sy->dir) && !strcmp(s->fav_pat[i], pd)) { s->cur_fav = i; return; }
+        for (int i = 0; i < N_FAVS && slot < 0; i++) if (!s->fav_syn[i][0]) slot = i;
+        if (slot < 0) return;                   /* all 32 used */
+        fav_begin(s);
+        snprintf(s->fav_syn[slot], LIB_NAME_LEN, "%s", sy->dir);
+        snprintf(s->fav_pat[slot], LIB_NAME_LEN, "%s", pd);
+        fav_end(s);
+        fav_relabel(s, slot);
+        s->cur_fav = slot;
+    } else if (p == P_FAV_REMOVE) {             /* the selected slot; later ones move up */
+        if (!s->fav_syn[c][0]) return;
+        fav_begin(s);
+        for (int i = c; i < N_FAVS - 1; i++) {
+            memcpy(s->fav_syn[i], s->fav_syn[i + 1], LIB_NAME_LEN);
+            memcpy(s->fav_pat[i], s->fav_pat[i + 1], LIB_NAME_LEN);
+        }
+        s->fav_syn[N_FAVS - 1][0] = 0;
+        s->fav_pat[N_FAVS - 1][0] = 0;
+        fav_end(s);
+        fav_relabel_all(s);
+    } else if (p == P_FAV_UP || p == P_FAV_DOWN) {
+        int o = p == P_FAV_UP ? c - 1 : c + 1;
+        if (o < 0 || o >= N_FAVS || !s->fav_syn[c][0]) return;
+        char ts[LIB_NAME_LEN], tp[LIB_NAME_LEN];
+        fav_begin(s);
+        memcpy(ts, s->fav_syn[c], LIB_NAME_LEN); memcpy(tp, s->fav_pat[c], LIB_NAME_LEN);
+        memcpy(s->fav_syn[c], s->fav_syn[o], LIB_NAME_LEN); memcpy(s->fav_pat[c], s->fav_pat[o], LIB_NAME_LEN);
+        memcpy(s->fav_syn[o], ts, LIB_NAME_LEN); memcpy(s->fav_pat[o], tp, LIB_NAME_LEN);
+        fav_end(s);
+        fav_relabel(s, c);
+        fav_relabel(s, o);
+        s->cur_fav = o;                         /* the selection follows the moved favourite */
+    }
 }
 
 /* Envelope preset -> A/D/S/R. "Patch" reads the playing patch's <global>. */
@@ -770,6 +982,7 @@ static void set_one(inst_t *s, int p, const char *val) {
     case PT_DYN:
         idx = dyn_find(s, p, val);
         if (idx < 0) break;
+        if (!s->restoring) s->missing[0] = 0;
         if (p == P_SYNTH) {
             if (!s->lib || idx >= s->lib->n_synths || idx == s->cur_synth) break;
             s->cur_synth = idx;           /* the patch list follows; remembered patch per synth */
@@ -779,7 +992,13 @@ static void set_one(inst_t *s, int p, const char *val) {
             s->synth_patch[s->cur_synth] = idx;
             request_load(s, 0);
         } else {
-            s->cur_fav = idx;             /* favourites: next step */
+            s->cur_fav = idx;             /* turning Fav loads that favourite */
+            int si = synth_by_dir(s->lib, s->fav_syn[idx]);
+            int pi = si >= 0 ? patch_by_dir(&s->lib->synths[si], s->fav_pat[idx]) : -1;
+            if (pi < 0) break;
+            s->cur_synth = si;
+            s->synth_patch[si] = pi;
+            request_load(s, 0);
         }
         break;
     case PT_TRIG:
@@ -821,8 +1040,24 @@ static void set_param(void *instance, const char *key, const char *val) {
             if (i == P_SYNTH || i == P_PATCH || i == P_FAV || PARAMS[i].type == PT_TRIG) continue;
             if (st_get(val, PARAMS[i].key, v, sizeof v)) set_one(s, i, v);
         }
-        if (st_get(val, "synth", v, sizeof v)) set_one(s, P_SYNTH, v);
-        if (st_get(val, "patch", v, sizeof v)) set_one(s, P_PATCH, v);
+        /* A saved synth or patch missing from the library: first patch of the
+         * same synth, else the first synth; get_error says what was missing. */
+        s->missing[0] = 0;
+        if (st_get(val, "synth", v, sizeof v)) {
+            if (dyn_find(s, P_SYNTH, v) >= 0) set_one(s, P_SYNTH, v);
+            else if (s->lib && s->lib->n_synths) {
+                snprintf(s->missing, sizeof s->missing, "Missing: %s", v);
+                s->cur_synth = 0;
+                s->synth_patch[0] = 0;
+            }
+        }
+        if (st_get(val, "patch", v, sizeof v) && !s->missing[0]) {
+            if (dyn_find(s, P_PATCH, v) >= 0) set_one(s, P_PATCH, v);
+            else if (cur_syn(s)) {
+                snprintf(s->missing, sizeof s->missing, "Missing: %s", v);
+                s->synth_patch[s->cur_synth] = 0;
+            }
+        }
         request_load(s, 1);               /* supersede any earlier request, no defaults */
         s->restoring = 0;
         return;
@@ -1081,6 +1316,7 @@ static void try_swap(inst_t *s) {
             s->pending_lib = NULL;
             s->retired[slot] = old;
             s->retired_t[slot] = 0;
+            fav_relabel_all(s);
         }
     }
 
@@ -1134,6 +1370,34 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
             for (int c = 0; c < 2; c++) flt_reset(&s->voices[k].fs[s->fslot][c], FMODES[fm].eng == FE_BBD);
     }
     if (s->fxf == FXF_LEN) cpu_cap(s, 0.0f, MAX_VOICES + 1);   /* a heavier mode sheds voices */
+
+    /* Arpeggiator: this block's steps, sample-accurate. Turning it on hands the
+     * held keys over from the live voices; turning it off ends its notes. */
+    {
+        int arp = (int)s->val[P_ARP];
+        if (arp && !s->arp_was) live_release(s);
+        s->arp_was = arp;
+        arp_cfg_t ac = {
+            .on = arp != 0, .latch = arp == 2,
+            .mode = (int)s->val[P_ARP_MODE], .rate = (int)s->val[P_ARP_RATE],
+            .octaves = (int)s->val[P_ARP_OCT], .octmode = (int)s->val[P_ARP_OCTMODE],
+            .velmode = (int)s->val[P_ARP_VEL],
+            .gate = s->val[P_ARP_GATE] * 0.01f, .swing = s->val[P_ARP_SWING] * 0.01f,
+            .ratchet = s->val[P_ARP_RATCHET] * 0.01f, .mutate = s->val[P_ARP_MUTATE] * 0.01f,
+        };
+        double hb = (g_host && g_host->get_beat_position) ? g_host->get_beat_position() : -1.0;
+        float bpm = (g_host && g_host->get_bpm) ? g_host->get_bpm() : 120.0f;
+        arp_ev_t ev[ARP_MAX_EV];
+        int nev = arp_block(&s->arp, &ac, hb, bpm, SR, frames, ev, ARP_MAX_EV);
+        for (int e = 0; e < nev; e++) {
+            if (ev[e].on) {
+                note_on_at(s, ev[e].note, ev[e].vel, ev[e].off, ev[e].tag);
+                s->arp_log[s->arp_nlog++ & 63] = ev[e].note;
+            } else {
+                release_tag(s, ev[e].tag, ev[e].off);
+            }
+        }
+    }
     const fmode_t *mc = &FMODES[s->fmode_cur], *mo = &FMODES[s->fmode_old];
     int slot = s->fslot, xfading = s->fxf > 0;
     float base_oct = LOG2_20 + s->val[P_CUTOFF] * LOG2_1000;
@@ -1149,10 +1413,17 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
         if (v->stage == ENV_OFF) continue;
         const zone_t *z = v->z;
         float inc = v->inc * bend;
+        if (v->gl != 0.0f) {                                   /* glide, stepped per block */
+            inc *= exp2f(v->gl * (1.0f / 12.0f));
+            float st = v->gl_step * (float)frames;
+            v->gl = fabsf(v->gl) <= st ? 0.0f : v->gl - (v->gl > 0 ? st : -st);
+        }
         int stereo = z->ch == 2;
 
         /* Per-voice cutoff: knob + keytrack + velocity, smoothed in octaves (~10 ms). */
-        float oct_t = base_oct + kt * (float)(v->n - 60) * (1.0f / 12.0f) + vcut * 4.0f * (v->vn - 1.0f);
+        float press = v->at > s->chan_at ? v->at : s->chan_at;
+        float oct_t = base_oct + kt * (float)(v->n - 60) * (1.0f / 12.0f) + vcut * 4.0f * (v->vn - 1.0f)
+                    + 4.0f * s->mod + 2.0f * press;
         if (!v->fc_init) { v->fc_oct = oct_t; v->fc_init = 1; }
         else v->fc_oct += 0.3f * (oct_t - v->fc_oct);
         float fc = exp2f(v->fc_oct), pos = (v->fc_oct - LOG2_20) * (1.0f / LOG2_1000);
@@ -1165,6 +1436,8 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
         if (stereo) flt_guard(fr);
 
         for (int i = 0; i < frames; i++) {
+            if (v->delay > 0) { v->delay--; continue; }       /* arp step later in this block */
+            if (i == v->rel_at) { v->rel_at = -1; voice_release(v); }
             switch (v->stage) {
             case ENV_A: v->env += a_inc; if (v->env >= 1.0f) { v->env = 1.0f; v->stage = ENV_D; } break;
             case ENV_D: v->env += d_c * (sus - v->env); if (fabsf(v->env - sus) < 1e-4f) v->stage = ENV_S; break;
@@ -1252,6 +1525,7 @@ static int get_error(void *instance, char *buf, int len) {
     inst_t *s = (inst_t *)instance;
     if (!s || !buf || len <= 0) return 0;
     if (s->lib && s->lib->error[0]) return snprintf(buf, len, "%s", s->lib->error);
+    if (s->missing[0]) return snprintf(buf, len, "%s", s->missing);
     const char *e = s->err[__atomic_load_n(&s->err_idx, __ATOMIC_ACQUIRE)];
     if (e[0]) return snprintf(buf, len, "%s", e);
     return 0;

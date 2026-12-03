@@ -7,7 +7,7 @@ ROOT="$SCRIPT_DIR/.."
 IMAGE="schwung-samplesynth-builder"
 docker build -q -t "$IMAGE" -f "$SCRIPT_DIR/Dockerfile" "$ROOT" > /dev/null || { echo "docker build failed" >&2; exit 1; }
 OUT=$(MSYS_NO_PATHCONV=1 docker run --rm --security-opt seccomp=unconfined "$IMAGE" bash -c "set -e && \
-    SRC='tests/harness.c src/dsp/library.c src/dsp/patch.c' && \
+    SRC='tests/harness.c src/dsp/library.c src/dsp/patch.c src/dsp/arp.c' && \
     FLAGS='-O1 -g -Wall -Wno-unused-parameter -Wno-unused-function' && \
     gcc \$FLAGS -fsanitize=address,undefined -o /tmp/h_asan \$SRC -lm -lpthread && \
     setarch \$(uname -m) -R /tmp/h_asan selftest 1>&2 && \
