@@ -10,7 +10,7 @@ Simplex multisample synth for Ableton Move, a Schwung **sound_generator**. You p
 ## Pipeline status
 - [x] Stage 1: Design (2026-12-02): decisions D1–D4 in the spec
 - [x] Stage 3: Scaffold (2026-12-02): full param surface, placeholder sine voice, builds for ARM64, self-test passes
-- [~] Stage 4: Code. **Importer done** (2026-12-02): `tools/sfm_import.py` + `tools/verify_library.py` + `scripts/push_library.sh`, verified on OB/SH5 Full and SK1/DX100 Lite. **Sample engine done** (2026-12-02): `library.c` (index.json), `patch.c` (sfz subset + WAV arena), worker thread + LRU cache, Hermite voices with crossfaded/sustain loops, ADSR, velocity layers, bend, voice steal; self-test passes under ASan/UBSan/TSan. **Filter done** (2026-12-02): `filter.h`, 31 analog-modelled modes gathered from Fizzik, Aphex, Res, JX, Krautdrums, Forge, Sher and Fouille, 10 ms mode crossfade, CPU measured on device. Next: arp, favourites, device test.
+- [~] Stage 4: Code. **Importer done** (2026-12-02): `tools/sfm_import.py` + `tools/verify_library.py` + `scripts/push_library.sh`, verified on OB/SH5 Full and SK1/DX100 Lite. **Sample engine done** (2026-12-02): `library.c` (index.json), `patch.c` (sfz subset + WAV arena), worker thread + LRU cache, Hermite voices with crossfaded/sustain loops, ADSR, velocity layers, bend, voice steal; self-test passes under ASan/UBSan/TSan. **Filter done** (2026-12-02): `filter.h`, 31 analog-modelled modes gathered from Fizzik, Aphex, Res, JX, Krautdrums, Forge, Sher and Fouille, 10 ms mode crossfade, CPU measured on device. **Device test passed** (2026-12-02): Junos + Polaris, 73 patches. **Pages simplified** (2026-12-03): Patch / Sound / Arp / Play / Settings, Envelope presets, Drive. Next: arp, favourites.
 - [ ] Stages 5–10: DSP review, build, device test, UI review, release, catalog
 
 ## Layout (target)
@@ -40,7 +40,7 @@ Source library on the desktop: `D:\0. SAMPLES && BANQUES DE SONS\SAMPLES FROM MA
 - Root level `knobs` mirror the Patch page. Sub-level `params` are string arrays, and each sub-level has a `name`.
 - `get_param` returns **-1** for unknown keys. Enums return option strings, and `set_param` accepts the string or a numeric index. Direct keys return raw values (no units).
 - Trigger params (Add Fav, Fav Up/Down/Remove, Rescan) are `"access":"write"` momentary triggers (Schwung ≥1.0), handled in `fire_trigger()`.
-- Envelope and glide times are **time enums** (128 log steps, 0 ms then 1 ms to 30 s) so the knob is exponential and the display readable. Floats map linearly on the host.
+- Envelope and glide times are **continuous floats in seconds** (unit `sec`, step 0.01, like Mello): the user chose smooth knobs over stepped time enums (2026-12-03). Every page has exactly 8 knobs and no menu-only params.
 - Enum `set_param` accepts the option name or a pure integer index (`parse_index`), never `atoi` of an unknown name.
 - **Audio thread:** no malloc, free, file I/O, logging or blocking locks. Patch loading posts to a worker, and `render_block` swaps with `trylock`.
 - Every user param goes through `get_param("state")` / `set_param("state")`, with a whitespace-tolerant JSON parser.

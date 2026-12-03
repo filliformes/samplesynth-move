@@ -9,17 +9,20 @@
  * worker thread into a RAM cache (LRU, Settings > Cache) and render_block swaps
  * them in with a trylock. Voices play 16-bit zones with cubic Hermite
  * interpolation, crossfaded loops, a per-voice 31-mode analog-modelled filter
- * (filter.h) and ADSR. Arp: next.
+ * (filter.h) with a Drive stage in front, and ADSR with named envelope
+ * presets. Arp: next.
  *
  * Threads: create/destroy/state restore run on the host loader thread;
  * on_midi, render_block and live set/get_param on the audio callback (no
  * malloc, free, file I/O or blocking locks there). The worker owns every
  * loaded patch and is the only thread that frees one.
  *
- * Pages: root/Patch [synth patch fav add_fav octave cutoff release volume]
- *        Sound      [attack decay sustain release flt_mode cutoff reso volume]
- *        Arp        [arp arp_mode arp_rate arp_oct arp_gate arp_swing arp_pattern arp_mutate]
- *        Settings   [midi_ch voices glide bend vel_amp defaults cache fav_edit]
+ * Pages (8 knobs each, no menu-only params):
+ *   root/Patch [synth patch cutoff reso env_preset attack release volume]
+ *   Sound      [cutoff reso drive flt_mode attack decay sustain release]
+ *   Arp        [arp arp_mode arp_rate arp_oct arp_gate arp_swing arp_ratchet arp_mutate]
+ *   Play       [glide bend vel_amp vel_cutoff keytrack voices arp_octmode arp_vel]
+ *   Settings   [midi_ch fav add_fav fav_remove fav_up fav_down rescan cache]
  */
 
 #define _GNU_SOURCE
@@ -40,7 +43,6 @@
 
 #define SR          44100.0f
 #define MAX_VOICES  32
-#define N_TIMES     128
 #define N_FAVS      32
 #define NAME_LEN    LIB_NAME_LEN
 #define CACHE_MAX   48           /* resident patches, whatever their size */
@@ -94,63 +96,53 @@ static const char *ARP_RATES[] = {
     "1/1", "1/1T", "1/1D", "1/2", "1/2T", "1/2D", "1/4", "1/4T", "1/4D",
     "1/8", "1/8T", "1/8D", "1/16", "1/16T", "1/16D", "1/32", "1/32T", "1/32D"
 };
-static const char *ARP_PATTERNS[] = {
-    "Straight", "Offbeat", "E 3/8", "E 5/8", "E 7/8", "E 5/16", "E 7/16", "E 9/16",
-    "Clave", "Tresillo", "Gallop", "Push", "Stutter", "Skip 1", "Skip 2", "Rnd 50%"
-};
 static const char *ARP_OCTMODES[] = { "Up", "Down", "Up/Down" };
 static const char *ARP_VELS[]     = { "Played", "Fixed", "Accent" };
 static const char *MIDI_CHS[]     = { "All", "1","2","3","4","5","6","7","8",
                                       "9","10","11","12","13","14","15","16" };
-static const char *DEFAULTS[]     = { "Preset", "Neutral" };
 static const char *CACHES[]       = { "Off", "128 MB", "256 MB", "384 MB" };   /* Move: 1.85 GB RAM */
-static const char *FAV_EDITS[]    = { "Add", "Replace" };
-static const char *OFF_ON[]       = { "Off", "On" };
 
 #define NOPT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
-/* Time enum (attack/decay/release/glide): 0 ms, then 1 ms to 30 s on a log
- * curve. An enum gives a readable value AND an exponential knob law, which a
- * float with unit "sec" cannot (the host only maps floats linearly). */
-static float g_time_ms[N_TIMES];
-static char  g_time_str[N_TIMES][12];
-static const char *g_time_opts[N_TIMES];
-
-static void init_time_table(void) {
-    for (int i = 0; i < N_TIMES; i++) {
-        float ms = (i == 0) ? 0.0f : powf(30000.0f, (float)(i - 1) / (float)(N_TIMES - 2));
-        g_time_ms[i] = ms;
-        if (i == 0)            snprintf(g_time_str[i], 12, "0 ms");
-        else if (ms < 10.0f)   snprintf(g_time_str[i], 12, "%.2f ms", ms);
-        else if (ms < 100.0f)  snprintf(g_time_str[i], 12, "%.1f ms", ms);
-        else if (ms < 1000.0f) snprintf(g_time_str[i], 12, "%.0f ms", ms);
-        else if (ms < 10000.0f) snprintf(g_time_str[i], 12, "%.2f s", ms * 0.001f);
-        else                   snprintf(g_time_str[i], 12, "%.1f s", ms * 0.001f);
-        g_time_opts[i] = g_time_str[i];
-    }
-}
-
-static int time_idx_for_ms(float ms) {
-    int best = 0; float bd = 1e9f;
-    for (int i = 0; i < N_TIMES; i++) {
-        float d = fabsf(g_time_ms[i] - ms);
-        if (d < bd) { bd = d; best = i; }
-    }
-    return best;
-}
+/* Envelope presets (Mello style): turning the knob sets A/D/S/R; touching any
+ * of those four afterwards shows Custom. "Patch" = the patch's own envelope
+ * (its <global> ampeg values), re-applied on every patch change. */
+typedef struct { const char *name; float a, d, s, r; } envdef_t;   /* seconds, sustain 0..1 */
+static const envdef_t ENVS[] = {
+    { "Patch",         0.0001f, 0.6f,  1.0f,  0.05f },   /* fallback when the patch has none */
+    { "Keys",          0.002f,  1.2f,  0.6f,  0.25f },
+    { "Pluck",         0.001f,  0.35f, 0.0f,  0.2f  },
+    { "Pluck Bass",    0.001f,  0.6f,  0.15f, 0.08f },
+    { "Stab",          0.001f,  0.22f, 0.35f, 0.12f },
+    { "Staccato",      0.002f,  0.12f, 0.0f,  0.06f },
+    { "Gate",          0.001f,  0.05f, 1.0f,  0.015f },
+    { "Organ",         0.005f,  0.05f, 1.0f,  0.04f },
+    { "Strings",       0.25f,   0.5f,  0.85f, 0.6f  },
+    { "Pad",           0.4f,    1.5f,  0.8f,  1.5f  },
+    { "Slow Pad",      1.5f,    3.0f,  0.75f, 3.5f  },
+    { "Swell",         0.9f,    0.8f,  1.0f,  0.9f  },
+    { "Reverse Swell", 2.0f,    0.1f,  1.0f,  0.01f },
+    { "Soft Lead",     0.04f,   0.4f,  0.85f, 0.3f  },
+    { "Brass",         0.06f,   0.35f, 0.75f, 0.2f  },
+    { "Pizzicato",     0.001f,  0.18f, 0.0f,  0.12f },
+    { "Drone",         3.0f,    0.1f,  1.0f,  6.0f  },
+    { "Custom",        0, 0, 0, 0 },                     /* display only */
+};
+#define N_ENVS     NOPT(ENVS)
+#define ENV_PATCH  0
+#define ENV_CUSTOM (N_ENVS - 1)
+static const char *ENV_NAMES[N_ENVS];                   /* filled at init */
 
 /* ── Parameter registry ──────────────────────────────────────────────────── */
 
-typedef enum { PT_FLOAT, PT_INT, PT_ENUM, PT_TIME, PT_DYN, PT_TRIG } ptype_t;
+typedef enum { PT_FLOAT, PT_INT, PT_ENUM, PT_DYN, PT_TRIG } ptype_t;
 
 enum {
-    P_SYNTH, P_PATCH, P_FAV, P_ADD_FAV, P_OCTAVE,
-    P_ATTACK, P_DECAY, P_SUSTAIN, P_RELEASE, P_FMODE, P_CUTOFF, P_RESO, P_VOLUME,
-    P_KEYTRACK, P_VELCUT,
-    P_ARP, P_ARP_MODE, P_ARP_RATE, P_ARP_OCT, P_ARP_GATE, P_ARP_SWING, P_ARP_PAT, P_ARP_MUTATE,
-    P_ARP_OCTMODE, P_ARP_RATCHET, P_ARP_RCHANCE, P_ARP_VEL,
-    P_MIDICH, P_VOICES, P_GLIDE, P_BEND, P_VELAMP, P_DEFAULTS, P_CACHE, P_FAVEDIT,
-    P_LOADSYNTH, P_FAV_UP, P_FAV_DOWN, P_FAV_REMOVE, P_RESCAN,
+    P_SYNTH, P_PATCH, P_ENVPRE, P_ATTACK, P_DECAY, P_SUSTAIN, P_RELEASE,
+    P_FMODE, P_CUTOFF, P_RESO, P_DRIVE, P_VOLUME,
+    P_ARP, P_ARP_MODE, P_ARP_RATE, P_ARP_OCT, P_ARP_GATE, P_ARP_SWING, P_ARP_RATCHET, P_ARP_MUTATE,
+    P_GLIDE, P_BEND, P_VELAMP, P_VELCUT, P_KEYTRACK, P_VOICES, P_ARP_OCTMODE, P_ARP_VEL,
+    P_MIDICH, P_FAV, P_ADD_FAV, P_FAV_REMOVE, P_FAV_UP, P_FAV_DOWN, P_RESCAN, P_CACHE,
     P_COUNT
 };
 
@@ -165,52 +157,47 @@ typedef struct {
 #define F(k,n,u,mn,mx,d,s)  { k, n, u, PT_FLOAT, mn, mx, d, s, NULL, 0 }
 #define I(k,n,u,mn,mx,d)    { k, n, u, PT_INT,   mn, mx, d, 1, NULL, 0 }
 #define E(k,n,o,d)          { k, n, NULL, PT_ENUM, 0, NOPT(o)-1, d, 1, o, NOPT(o) }
-#define T(k,n,d_ms)         { k, n, NULL, PT_TIME, 0, N_TIMES-1, d_ms, 1, NULL, 0 }
 #define D(k,n)              { k, n, NULL, PT_DYN,  0, 0, 0, 1, NULL, 0 }
 #define G(k,n)              { k, n, NULL, PT_TRIG, 0, 0, 0, 1, NULL, 0 }
 
-/* PT_TIME defaults are in ms and converted to an index at create time. */
+/* Times are seconds, continuous like Mello (the host maps floats linearly). */
 static const pdef_t PARAMS[P_COUNT] = {
     [P_SYNTH]      = D("synth",      "Synth"),
     [P_PATCH]      = D("patch",      "Patch"),
-    [P_FAV]        = D("fav",        "Fav"),
-    [P_ADD_FAV]    = G("add_fav",    "Add Fav"),
-    [P_OCTAVE]     = I("octave",     "Octave", NULL, -3, 3, 0),
-    [P_ATTACK]     = T("attack",     "Attack",  2.0f),
-    [P_DECAY]      = T("decay",      "Decay",   800.0f),
-    [P_SUSTAIN]    = F("sustain",    "Sustain", "%", 0, 1, 1.0f, 0.01f),
-    [P_RELEASE]    = T("release",    "Release", 300.0f),
-    [P_FMODE]      = E("flt_mode",   "Mode", FILTER_MODES, 2),
-    [P_CUTOFF]     = F("cutoff",     "Cutoff",  "%", 0, 1, 1.0f, 0.005f),
-    [P_RESO]       = F("reso",       "Reso",    "%", 0, 1, 0.0f, 0.01f),
-    [P_VOLUME]     = F("volume",     "Volume",  "%", 0, 1, 0.8f, 0.01f),
-    [P_KEYTRACK]   = F("keytrack",   "Keytrack", "%", 0, 1, 0.5f, 0.01f),
-    [P_VELCUT]     = F("vel_cutoff", "Vel>Cutoff", "%", 0, 1, 0.0f, 0.01f),
+    [P_ENVPRE]     = E("env_preset", "Envelope", ENV_NAMES, ENV_PATCH),
+    [P_ATTACK]     = F("attack",     "Attack",  "sec", 0, 5,  0.0001f, 0.01f),
+    [P_DECAY]      = F("decay",      "Decay",   "sec", 0, 5,  0.6f,    0.01f),
+    [P_SUSTAIN]    = F("sustain",    "Sustain", "%",   0, 1,  1.0f,    0.01f),
+    [P_RELEASE]    = F("release",    "Release", "sec", 0, 10, 0.05f,   0.01f),
+    [P_FMODE]      = E("flt_mode",   "Filter Mode", FILTER_MODES, 2),
+    [P_CUTOFF]     = F("cutoff",     "Cutoff",    "%", 0, 1, 1.0f, 0.005f),
+    [P_RESO]       = F("reso",       "Resonance", "%", 0, 1, 0.0f, 0.01f),
+    [P_DRIVE]      = F("drive",      "Drive",     "%", 0, 1, 0.0f, 0.01f),
+    [P_VOLUME]     = F("volume",     "Volume",    "%", 0, 1, 0.8f, 0.01f),
     [P_ARP]        = E("arp",        "Arp", ARP_ONOFF, 0),
     [P_ARP_MODE]   = E("arp_mode",   "Mode", ARP_MODES, 0),
     [P_ARP_RATE]   = E("arp_rate",   "Rate", ARP_RATES, 12),
     [P_ARP_OCT]    = I("arp_oct",    "Octaves", NULL, 1, 4, 1),
     [P_ARP_GATE]   = I("arp_gate",   "Gate",  "%", 5, 150, 50),
     [P_ARP_SWING]  = I("arp_swing",  "Swing", "%", 50, 75, 50),
-    [P_ARP_PAT]    = E("arp_pattern","Pattern", ARP_PATTERNS, 0),
+    [P_ARP_RATCHET]= I("arp_ratchet","Ratchet", "%", 0, 100, 0),
     [P_ARP_MUTATE] = I("arp_mutate", "Mutate", "%", 0, 100, 0),
-    [P_ARP_OCTMODE]= E("arp_octmode","Oct Mode", ARP_OCTMODES, 0),
-    [P_ARP_RATCHET]= I("arp_ratchet","Ratchet", NULL, 1, 4, 1),
-    [P_ARP_RCHANCE]= I("arp_rchance","Ratchet %", "%", 0, 100, 100),
-    [P_ARP_VEL]    = E("arp_vel",    "Velocity", ARP_VELS, 0),
-    [P_MIDICH]     = E("midi_ch",    "MIDI Ch", MIDI_CHS, 0),
-    [P_VOICES]     = I("voices",     "Voices", NULL, 4, MAX_VOICES, 16),
-    [P_GLIDE]      = T("glide",      "Glide", 0.0f),
+    [P_GLIDE]      = F("glide",      "Glide", "sec", 0, 2, 0.0f, 0.01f),
     [P_BEND]       = I("bend",       "Bend Range", "st", 0, 12, 2),
-    [P_VELAMP]     = F("vel_amp",    "Vel>Amp", "%", 0, 1, 0.7f, 0.01f),
-    [P_DEFAULTS]   = E("defaults",   "Defaults", DEFAULTS, 0),
-    [P_CACHE]      = E("cache",      "Cache", CACHES, 2),
-    [P_FAVEDIT]    = E("fav_edit",   "Fav Edit", FAV_EDITS, 0),
-    [P_LOADSYNTH]  = E("load_synth", "Load on Synth", OFF_ON, 1),
+    [P_VELAMP]     = F("vel_amp",    "Vel>Amp",    "%", 0, 1, 0.7f, 0.01f),
+    [P_VELCUT]     = F("vel_cutoff", "Vel>Cutoff", "%", 0, 1, 0.0f, 0.01f),
+    [P_KEYTRACK]   = F("keytrack",   "Keytrack",   "%", 0, 1, 0.5f, 0.01f),
+    [P_VOICES]     = I("voices",     "Voices", NULL, 4, MAX_VOICES, 16),
+    [P_ARP_OCTMODE]= E("arp_octmode","Arp Oct Mode", ARP_OCTMODES, 0),
+    [P_ARP_VEL]    = E("arp_vel",    "Arp Velocity", ARP_VELS, 0),
+    [P_MIDICH]     = E("midi_ch",    "MIDI Ch", MIDI_CHS, 0),
+    [P_FAV]        = D("fav",        "Fav"),
+    [P_ADD_FAV]    = G("add_fav",    "Add Fav"),
+    [P_FAV_REMOVE] = G("fav_remove", "Remove Fav"),
     [P_FAV_UP]     = G("fav_up",     "Fav Up"),
     [P_FAV_DOWN]   = G("fav_down",   "Fav Down"),
-    [P_FAV_REMOVE] = G("fav_remove", "Fav Remove"),
     [P_RESCAN]     = G("rescan",     "Rescan"),
+    [P_CACHE]      = E("cache",      "Cache", CACHES, 2),
 };
 
 
@@ -238,7 +225,7 @@ typedef struct {
     int   killing;
     float g;                     /* velocity x zone gain x level match (before the filter) */
     float pl, pr;                /* pan gains (after the filter) */
-    int   n;                     /* played note after Octave (keytrack) */
+    int   n;                     /* played note (keytrack) */
     float vn;                    /* velocity 0..1 */
     float fc_oct;                /* smoothed cutoff, log2 Hz */
     int   fc_init;
@@ -256,7 +243,7 @@ typedef struct {
 } centry_t;
 
 typedef struct {
-    float val[P_COUNT];              /* enum/time/int params hold their index/value */
+    float val[P_COUNT];              /* enum/int params hold their index/value */
 
     /* Library: published lib_t, swapped by the audio thread after a rescan */
     char   root[256];
@@ -301,6 +288,7 @@ typedef struct {
     /* Filter mode crossfade (audio thread) */
     int      fmode_cur, fmode_old, fslot;
     int      fxf;                    /* crossfade samples left */
+    float    drive_sm;               /* smoothed Drive */
 } inst_t;
 
 static inline float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
@@ -394,7 +382,7 @@ static void request_load(inst_t *s, int force) {
     int key = (s->cur_synth << 8) | pi;
     if (!force && key == s->last_req) return;
     s->last_req = key;
-    int apply = !s->restoring && (int)s->val[P_DEFAULTS] == 0;
+    int apply = !s->restoring;      /* patch defaults on live changes only */
     __atomic_store_n(&s->req_packed, (s->cur_synth << 16) | (pi << 1) | apply, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s->req_gen, 1, __ATOMIC_RELEASE);
     sem_post(&s->sem);
@@ -572,10 +560,7 @@ static void *worker_main(void *arg) {
 static void *create_instance(const char *module_dir, const char *json_defaults) {
     inst_t *s = calloc(1, sizeof(inst_t));
     if (!s) return NULL;
-    for (int i = 0; i < P_COUNT; i++) {
-        const pdef_t *d = &PARAMS[i];
-        s->val[i] = (d->type == PT_TIME) ? (float)time_idx_for_ms(d->def) : d->def;
-    }
+    for (int i = 0; i < P_COUNT; i++) s->val[i] = PARAMS[i].def;
     const char *root = getenv("SAMPLESYNTH_ROOT");
     snprintf(s->root, sizeof s->root, "%s", (root && *root) ? root : DEFAULT_ROOT);
     s->last_req = -1;
@@ -635,7 +620,7 @@ static void note_off(inst_t *s, int note);
 static void note_on(inst_t *s, int note, int vel) {
     const patch_t *p = s->cur;
     if (!p || !p->n_zones) return;
-    int n = note + 12 * (int)s->val[P_OCTAVE];
+    int n = note;
     if (n < 0 || n > 127) return;
     const zone_t *z = patch_find_zone(p, n, vel);
     if (!z) return;
@@ -718,12 +703,31 @@ static void fire_trigger(inst_t *s, int p) {
     /* Favourites triggers: next step (favourites.json). */
 }
 
+/* Envelope preset -> A/D/S/R. "Patch" reads the playing patch's <global>. */
+static void apply_env(inst_t *s) {
+    int e = (int)s->val[P_ENVPRE];
+    if (e == ENV_CUSTOM) return;
+    const envdef_t *d = &ENVS[e];
+    s->val[P_ATTACK] = d->a; s->val[P_DECAY] = d->d; s->val[P_SUSTAIN] = d->s; s->val[P_RELEASE] = d->r;
+    const patch_t *p = s->cur;
+    if (e != ENV_PATCH || !p) return;
+    if (p->amp_attack >= 0)  s->val[P_ATTACK]  = clampf(p->amp_attack, 0, 5);
+    if (p->amp_decay >= 0)   s->val[P_DECAY]   = clampf(p->amp_decay, 0, 5);
+    if (p->amp_sustain >= 0) s->val[P_SUSTAIN] = clampf(p->amp_sustain, 0, 1);
+    if (p->amp_release >= 0) s->val[P_RELEASE] = clampf(p->amp_release, 0, 10);
+}
+
 static void set_one(inst_t *s, int p, const char *val) {
     const pdef_t *d = &PARAMS[p];
     int idx;
+    float f;
     switch (d->type) {
     case PT_FLOAT:
-        s->val[p] = clampf((float)atof(val), d->min, d->max);
+        f = clampf((float)atof(val), d->min, d->max);
+        /* Turning an envelope knob by hand leaves the preset: show Custom. */
+        if (!s->restoring && p >= P_ATTACK && p <= P_RELEASE && fabsf(f - s->val[p]) > 1e-6f)
+            s->val[P_ENVPRE] = (float)ENV_CUSTOM;
+        s->val[p] = f;
         break;
     case PT_INT:
         s->val[p] = clampf((float)atoi(val), d->min, d->max);
@@ -733,11 +737,7 @@ static void set_one(inst_t *s, int p, const char *val) {
         if (idx < 0) idx = parse_index(val);
         if (idx >= 0 && idx < d->nopts) s->val[p] = (float)idx;
         if (p == P_CACHE) __atomic_store_n(&s->cache_sel, (int)s->val[p], __ATOMIC_RELAXED);
-        break;
-    case PT_TIME:
-        idx = match_opt(val, g_time_opts, N_TIMES);
-        if (idx < 0) idx = parse_index(val);
-        if (idx >= 0 && idx < N_TIMES) s->val[p] = (float)idx;
+        if (p == P_ENVPRE && idx >= 0 && !s->restoring) apply_env(s);
         break;
     case PT_DYN:
         idx = dyn_find(s, p, val);
@@ -745,7 +745,7 @@ static void set_one(inst_t *s, int p, const char *val) {
         if (p == P_SYNTH) {
             if (!s->lib || idx >= s->lib->n_synths || idx == s->cur_synth) break;
             s->cur_synth = idx;           /* the patch list follows; remembered patch per synth */
-            if ((int)s->val[P_LOADSYNTH]) request_load(s, 0);
+            request_load(s, 0);
         } else if (p == P_PATCH) {
             if (!cur_syn(s)) break;
             s->synth_patch[s->cur_synth] = idx;
@@ -786,7 +786,7 @@ static void set_param(void *instance, const char *key, const char *val) {
 
     if (strcmp(key, "state") == 0) {
         char v[NAME_LEN + 8];
-        /* Plain params first (the restored envelope wins over preset defaults),
+        /* Plain params first (the restored envelope wins over patch defaults),
          * then synth before patch: the patch list depends on the synth. */
         s->restoring = 1;
         for (int i = 0; i < P_COUNT; i++) {
@@ -810,7 +810,6 @@ static int get_one(inst_t *s, int p, char *buf, int len) {
     case PT_FLOAT: return snprintf(buf, len, "%.4f", s->val[p]);
     case PT_INT:   return snprintf(buf, len, "%d", (int)s->val[p]);
     case PT_ENUM:  return snprintf(buf, len, "%s", d->opts[(int)s->val[p]]);
-    case PT_TIME:  return snprintf(buf, len, "%s", g_time_opts[(int)s->val[p]]);
     case PT_DYN:   return snprintf(buf, len, "%s", dyn_name(s, p, dyn_cur(s, p)));
     case PT_TRIG:  return snprintf(buf, len, "0");
     }
@@ -857,10 +856,6 @@ static int build_chain_params(inst_t *s, char *buf, int len) {
             n = append(buf, len, n, "%s", ",\"type\":\"enum\"");
             n = append_opts(buf, len, n, d->opts, d->nopts);
             break;
-        case PT_TIME:
-            n = append(buf, len, n, "%s", ",\"type\":\"enum\"");
-            n = append_opts(buf, len, n, g_time_opts, N_TIMES);
-            break;
         case PT_DYN: {
             int cnt = dyn_count(s, p);
             for (int i = 0; i < cnt; i++) dyn_opts[i] = dyn_name(s, p, i);
@@ -879,27 +874,21 @@ static int build_chain_params(inst_t *s, char *buf, int len) {
     return n;
 }
 
+#define KN(a,b,c,d,e,f,g,h) "[\"" a "\",\"" b "\",\"" c "\",\"" d "\",\"" e "\",\"" f "\",\"" g "\",\"" h "\"]"
+#define K_PATCH    KN("synth","patch","cutoff","reso","env_preset","attack","release","volume")
+#define K_SOUND    KN("cutoff","reso","drive","flt_mode","attack","decay","sustain","release")
+#define K_ARP      KN("arp","arp_mode","arp_rate","arp_oct","arp_gate","arp_swing","arp_ratchet","arp_mutate")
+#define K_PLAY     KN("glide","bend","vel_amp","vel_cutoff","keytrack","voices","arp_octmode","arp_vel")
+#define K_SETTINGS KN("midi_ch","fav","add_fav","fav_remove","fav_up","fav_down","rescan","cache")
+#define LEVEL(id,k) "\"" id "\":{\"name\":\"" id "\",\"label\":\"" id "\",\"knobs\":" k ",\"params\":" k "}"
+#define LINK(id)    "{\"level\":\"" id "\",\"label\":\"" id "\"}"
+
 static const char *UI_HIERARCHY =
     "{\"modes\":null,\"pad_layout\":\"chromatic\",\"levels\":{"
-    "\"root\":{\"name\":\"SampleSynth\","
-      "\"knobs\":[\"synth\",\"patch\",\"fav\",\"add_fav\",\"octave\",\"cutoff\",\"release\",\"volume\"],"
-      "\"params\":[{\"level\":\"Patch\",\"label\":\"Patch\"},{\"level\":\"Sound\",\"label\":\"Sound\"},"
-                  "{\"level\":\"Arp\",\"label\":\"Arp\"},{\"level\":\"Settings\",\"label\":\"Settings\"}]},"
-    "\"Patch\":{\"name\":\"Patch\",\"label\":\"Patch\","
-      "\"knobs\":[\"synth\",\"patch\",\"fav\",\"add_fav\",\"octave\",\"cutoff\",\"release\",\"volume\"],"
-      "\"params\":[\"synth\",\"patch\",\"fav\",\"add_fav\",\"octave\",\"cutoff\",\"release\",\"volume\"]},"
-    "\"Sound\":{\"name\":\"Sound\",\"label\":\"Sound\","
-      "\"knobs\":[\"attack\",\"decay\",\"sustain\",\"release\",\"flt_mode\",\"cutoff\",\"reso\",\"volume\"],"
-      "\"params\":[\"attack\",\"decay\",\"sustain\",\"release\",\"flt_mode\",\"cutoff\",\"reso\",\"volume\","
-                  "\"keytrack\",\"vel_cutoff\"]},"
-    "\"Arp\":{\"name\":\"Arp\",\"label\":\"Arp\","
-      "\"knobs\":[\"arp\",\"arp_mode\",\"arp_rate\",\"arp_oct\",\"arp_gate\",\"arp_swing\",\"arp_pattern\",\"arp_mutate\"],"
-      "\"params\":[\"arp\",\"arp_mode\",\"arp_rate\",\"arp_oct\",\"arp_gate\",\"arp_swing\",\"arp_pattern\",\"arp_mutate\","
-                  "\"arp_octmode\",\"arp_ratchet\",\"arp_rchance\",\"arp_vel\"]},"
-    "\"Settings\":{\"name\":\"Settings\",\"label\":\"Settings\","
-      "\"knobs\":[\"midi_ch\",\"voices\",\"glide\",\"bend\",\"vel_amp\",\"defaults\",\"cache\",\"fav_edit\"],"
-      "\"params\":[\"midi_ch\",\"voices\",\"glide\",\"bend\",\"vel_amp\",\"defaults\",\"cache\",\"fav_edit\","
-                  "\"load_synth\",\"fav_up\",\"fav_down\",\"fav_remove\",\"rescan\"]}"
+    "\"root\":{\"name\":\"SampleSynth\",\"knobs\":" K_PATCH ","
+      "\"params\":[" LINK("Patch") "," LINK("Sound") "," LINK("Arp") "," LINK("Play") "," LINK("Settings") "]},"
+    LEVEL("Patch", K_PATCH) "," LEVEL("Sound", K_SOUND) "," LEVEL("Arp", K_ARP) ","
+    LEVEL("Play", K_PLAY) "," LEVEL("Settings", K_SETTINGS)
     "}}";
 
 static int get_param(void *instance, const char *key, char *buf, int buf_len) {
@@ -1000,14 +989,12 @@ static inline float softclip(float x) {
     return x < 0 ? -y : y;
 }
 
-/* Preset defaults (Settings > Defaults = Preset) from the patch's <global>. */
-static void apply_preset_defaults(inst_t *s, const patch_t *p) {
-    if (p->amp_attack >= 0)  s->val[P_ATTACK]  = (float)time_idx_for_ms(p->amp_attack * 1000.0f);
-    if (p->amp_decay >= 0)   s->val[P_DECAY]   = (float)time_idx_for_ms(p->amp_decay * 1000.0f);
-    if (p->amp_sustain >= 0) s->val[P_SUSTAIN] = clampf(p->amp_sustain, 0, 1);
-    if (p->amp_release >= 0) s->val[P_RELEASE] = (float)time_idx_for_ms(p->amp_release * 1000.0f);
+/* Live patch change: the patch's own vel>amp and bend range from its <global>,
+ * and its envelope while Envelope = Patch. Never on state restore. */
+static void apply_patch_defaults(inst_t *s, const patch_t *p) {
     if (p->amp_veltrack >= 0) s->val[P_VELAMP] = clampf(p->amp_veltrack, 0, 1);
-    if (p->bend >= 0)        s->val[P_BEND]    = clampf((float)p->bend, 0, 12);
+    if (p->bend >= 0)         s->val[P_BEND]   = clampf((float)p->bend, 0, 12);
+    if ((int)s->val[P_ENVPRE] == ENV_PATCH) apply_env(s);
 }
 
 /* Find a synth/patch of the old index in the new one, by folder name. */
@@ -1064,7 +1051,7 @@ static void try_swap(inst_t *s) {
         } else {
             apply = 0;                                     /* wait for the previous swap's fade */
         }
-        if (apply && p->n_zones) apply_preset_defaults(s, p);
+        if (apply && p->n_zones && s->cur == p) apply_patch_defaults(s, p);
     }
     __atomic_store_n(&s->has_pending, s->pending || s->pending_lib, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&s->mu);
@@ -1075,10 +1062,10 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
     if (!s) { memset(out_lr, 0, (size_t)frames * 4); return; }
     try_swap(s);
 
-    float a_ms = g_time_ms[(int)s->val[P_ATTACK]];
+    float a_ms = s->val[P_ATTACK] * 1000.0f;
     float a_inc = (a_ms < 0.05f) ? 1.0f : 1.0f / (a_ms * 0.001f * SR);
-    float d_c = env_coef(g_time_ms[(int)s->val[P_DECAY]]);
-    float r_c = env_coef(g_time_ms[(int)s->val[P_RELEASE]]);
+    float d_c = env_coef(s->val[P_DECAY] * 1000.0f);
+    float r_c = env_coef(s->val[P_RELEASE] * 1000.0f);
     float sus = s->val[P_SUSTAIN];
     float vol = s->val[P_VOLUME];
     float bend = powf(2.0f, s->bend_st / 12.0f);
@@ -1105,6 +1092,15 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
     float reso = s->val[P_RESO], kt = s->val[P_KEYTRACK], vcut = s->val[P_VELCUT];
     const float vac_up = 1.0f - expf(-(float)frames / (0.006f * SR));   /* vactrol: fast on */
     const float vac_dn = 1.0f - expf(-(float)frames / (0.150f * SR));   /* slow off */
+
+    /* Drive: tanh saturation in front of the filter, smoothed per block (~10 ms).
+     * Gain up to +24 dB; makeup keeps a half-scale signal at its level, so the
+     * knob adds density and grit more than loudness. */
+    s->drive_sm += 0.3f * (s->val[P_DRIVE] - s->drive_sm);
+    if (s->drive_sm < 1e-4f) s->drive_sm = 0.0f;
+    int driving = s->drive_sm > 0.0f;
+    float dk = 1.0f + 15.0f * s->drive_sm * s->drive_sm;
+    float dmk = 0.5f / flt_tanh(0.5f * dk);
 
     for (int k = 0; k < MAX_VOICES; k++) {
         voice_t *v = &s->voices[k];
@@ -1144,9 +1140,11 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
                 if (left < EDGE_FADE) g *= (float)(left > 0 ? left : 0) * (1.0f / EDGE_FADE);
             }
             float l = read_ch(z, v->ip, v->fr, 0, v->looping) * v->g;
+            if (driving) l = flt_tanh(l * dk) * dmk;
             float yl = flt_tick(mc, fl, &cc, l), yr;
             if (stereo) {
                 float r = read_ch(z, v->ip, v->fr, 1, v->looping) * v->g;
+                if (driving) r = flt_tanh(r * dk) * dmk;
                 yr = flt_tick(mc, fr, &cc, r);
                 if (xfading) {
                     float w = clampf((float)(FXF_LEN - s->fxf + i) * (1.0f / FXF_LEN), 0.0f, 1.0f);
@@ -1208,8 +1206,8 @@ static int get_error(void *instance, char *buf, int len) {
 
 plugin_api_v2_t *move_plugin_init_v2(const host_api_v1_t *host) {
     g_host = host;
-    init_time_table();
     for (int i = 0; i < N_FMODES; i++) FILTER_MODES[i] = FMODES[i].name;
+    for (int i = 0; i < N_ENVS; i++) ENV_NAMES[i] = ENVS[i].name;
     static plugin_api_v2_t api = {
         .api_version      = 2,
         .create_instance  = create_instance,

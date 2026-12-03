@@ -158,8 +158,9 @@ int main(int argc, char **argv) {
     api->set_param(inst, "voices", "16");
     api->set_param(inst, "cutoff", "0.55");
     api->set_param(inst, "reso", "0.7");
+    api->set_param(inst, "drive", "0.5");                 /* worst case: Drive on too */
     const char *modes[] = { "Off", "LP12", "MS-20", "Moog", "Moog NL", "Jupiter", "Sherman", "Comb+", "Formant" };
-    printf("\n16 held voices, avg / max render_block (us, budget 2902):\n");
+    printf("\n16 held voices + Drive, avg / max render_block (us, budget 2902):\n");
     for (int m = 0; m < (int)(sizeof modes / sizeof modes[0]); m++) {
         api->set_param(inst, "flt_mode", modes[m]);
         for (int k = 0; k < 16; k++) midi(0x90, 36 + k * 3, 100);

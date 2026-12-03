@@ -8,7 +8,6 @@
 #include <unistd.h>
 
 static char big[131072];
-static char st0[64];
 
 /* ── Synthetic library ───────────────────────────────────────────────────── */
 
@@ -156,12 +155,25 @@ static void test_params(void) {
     api->get_param(s, "flt_mode", big, sizeof big); assert(!strcmp(big, "Moog"));
     api->set_param(s, "arp_rate", "3");
     api->get_param(s, "arp_rate", big, sizeof big); assert(!strcmp(big, "1/2"));
-    api->get_param(s, "attack", st0, sizeof st0);
-    api->set_param(s, "attack", "120 ms");
-    api->get_param(s, "attack", big, sizeof big); assert(!strcmp(big, st0));
-    api->set_param(s, "attack", g_time_opts[time_idx_for_ms(120.0f)]);
-    api->get_param(s, "attack", big, sizeof big);
-    assert(!strcmp(big, g_time_opts[time_idx_for_ms(120.0f)]));
+    /* Removed params answer -1. */
+    assert(api->get_param(s, "octave", big, sizeof big) == -1);
+    assert(api->get_param(s, "arp_pattern", big, sizeof big) == -1);
+    /* Envelope preset sets A/D/S/R; touching one of them shows Custom. */
+    api->set_param(s, "env_preset", "Pad");
+    api->get_param(s, "attack", big, sizeof big); assert(fabs(atof(big) - 0.4) < 1e-3);
+    api->get_param(s, "release", big, sizeof big); assert(fabs(atof(big) - 1.5) < 1e-3);
+    api->set_param(s, "attack", "0.4");                 /* same value: stays on Pad */
+    api->get_param(s, "env_preset", big, sizeof big); assert(!strcmp(big, "Pad"));
+    api->set_param(s, "attack", "0.12");
+    api->get_param(s, "attack", big, sizeof big); assert(fabs(atof(big) - 0.12) < 1e-4);
+    api->get_param(s, "env_preset", big, sizeof big); assert(!strcmp(big, "Custom"));
+    api->set_param(s, "attack", "99");                  /* clamped to 5 s */
+    api->get_param(s, "attack", big, sizeof big); assert(fabs(atof(big) - 5.0) < 1e-4);
+    api->set_param(s, "arp_ratchet", "40");
+    api->get_param(s, "arp_ratchet", big, sizeof big); assert(!strcmp(big, "40"));
+    /* Every page has exactly 8 knobs and no menu-only params. */
+    api->get_param(s, "ui_hierarchy", big, sizeof big);
+    assert(strstr(big, "\"Play\"") && !strstr(big, "octave") && !strstr(big, "defaults"));
     api->set_param(s, "cache", "128 MB");
     api->get_param(s, "cache", big, sizeof big); assert(!strcmp(big, "128 MB"));
     api->destroy_instance(s);
@@ -182,11 +194,13 @@ static void test_engine(void) {
     assert(n > 0 && strstr(big, "\"Lead - Stereo\"") && !strstr(big, "Ghost"));
     assert(api->get_error(s, big, sizeof big) == 0);
 
-    /* First patch loads on create; preset defaults applied (veltrack 100 %). */
+    /* First patch loads on create; patch defaults applied (veltrack 100 %,
+     * Envelope = Patch takes its ampeg values). */
     wait_patch(s, "Keys - Sine");
     assert(in->cur->n_zones == 2);
     api->get_param(s, "vel_amp", big, sizeof big); assert(atof(big) > 0.99);
-    api->get_param(s, "release", big, sizeof big); printf("preset release = %s\n", big);
+    api->get_param(s, "release", big, sizeof big); assert(fabs(atof(big) - 0.05) < 1e-4);
+    api->get_param(s, "decay", big, sizeof big); assert(fabs(atof(big) - 0.6) < 1e-4);
 
     /* Pitch: C4 at root -> 261.6 Hz; C5 -> 523.3 Hz (count zero crossings over 1 s). */
     int pl, pr;
@@ -218,7 +232,7 @@ static void test_engine(void) {
     midi(s, 0x80, 60, 0);
     render(s, 100, NULL, NULL);
 
-    /* Octave shifts the played note and its zone choice. Out-of-range notes use the nearest zone. */
+    /* Out-of-range notes use the nearest zone. */
     midi(s, 0x90, 100, 127);
     render(s, 20, &pl, NULL);
     assert(pl > 1000);
@@ -234,6 +248,17 @@ static void test_engine(void) {
     zc = render(s, 344, &pl, NULL);
     printf("loop held: %d crossings/s (441 expected), peak %d\n", zc, pl);
     assert(zc >= 436 && zc <= 446 && pl > 3000);
+    /* Drive: full drive stays bounded and keeps the pitch; back to 0 is clean again. */
+    int clean = pl, dpk;
+    api->set_param(s, "drive", "1");
+    render(s, 40, NULL, NULL);
+    zc = render(s, 344, &dpk, NULL);
+    printf("drive 1: %d crossings/s, peak %d (clean %d)\n", zc, dpk, clean);
+    assert(zc >= 436 && zc <= 446 && dpk > clean / 2 && dpk < 32767);
+    api->set_param(s, "drive", "0");
+    render(s, 40, NULL, NULL);
+    render(s, 20, &dpk, NULL);
+    assert(abs(dpk - clean) < clean / 20);
     midi(s, 0x80, 60, 0);
     render(s, 200, NULL, NULL);
     assert(active_voices(s) == 0);
@@ -303,7 +328,8 @@ static void test_engine(void) {
     /* State: synth/patch by name; a restored envelope wins over preset defaults. */
     api->set_param(s, "patch", "Pad - Loop");
     wait_patch(s, "Pad - Loop");
-    api->set_param(s, "release", g_time_opts[time_idx_for_ms(1000.0f)]);
+    api->set_param(s, "release", "1.0");
+    api->set_param(s, "drive", "0.3");
     char st[8192];
     n = api->get_param(s, "state", st, sizeof st);
     assert(n > 0 && strstr(st, "\"patch\":\"Pad - Loop\""));
@@ -341,7 +367,7 @@ static void test_engine(void) {
     for (int t = 0; t < 2000 && in->lib->n_synths != 2; t++) { render(s, 1, NULL, NULL); usleep(1000); }
     assert(in->lib->n_synths == 2);
     api->get_param(s, "patch", big, sizeof big); assert(!strcmp(big, "Lead - Stereo"));
-    api->set_param(s, "synth", "Ghost");                 /* Load on Synth: on */
+    api->set_param(s, "synth", "Ghost");                 /* turning Synth loads its patch */
     wait_patch(s, "X - Y");
     midi(s, 0x90, 60, 100);
     render(s, 10, &pl, NULL);

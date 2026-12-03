@@ -21,8 +21,8 @@ Background, library facts and prior art: [docs/library-analysis.md](docs/library
 | # | Decision | Choice |
 |---|---|---|
 | D1 | Storage tier | **Per synth**: the importer writes Full or Lite for each synth |
-| D2 | Patch defaults | **Preset's own settings** (from the `.adg`), with a Settings toggle for Neutral. Note: every Samples From Mars Simpler is neutral (§3.1), so this only matters for other libraries. |
-| D3 | Pages | **Patch (root) + Sound + Arp + Settings**. Sound has 8 knobs: **A, D, S, R, Mode, Cutoff, Reso, Volume**. **No Drive.** |
+| D2 | Patch defaults | **Preset's own settings** (from the `.adg`): vel→amp and bend range on every live patch change, the envelope while Envelope = Patch. The Neutral toggle was dropped (2026-12-03): on Samples From Mars it made no audible difference. |
+| D3 | Pages | Revised 2026-12-03 for simplicity: **Patch (root) + Sound + Arp + Play + Settings**, 8 knobs each, **no menu-only params**. Drive is back (pre-filter). Envelope preset knob as in Mello. Times are continuous seconds. Removed: Octave, Defaults, Fav Edit, Load on Synth, Arp Pattern, Ratchet count/chance pair. |
 | D4 | Engine | In-house C sampler, reusing Mello's WAV loader and async-load pattern. No sfizz/xsynth, no LGPL. |
 
 ## 2. System overview
@@ -51,7 +51,7 @@ python tools/sfm_import.py --out <out> --reindex
 ### 3.1 What the `.adg` presets really contain (verified on all 607, 2026-12-02)
 - Each preset is an **Instrument Rack** holding **one `OriginalSimpler`** in classic multisample mode (573 presets), plus rack audio effects: Reverb (363), Saturator (255), delays (~650 across 4 types), Overdrive, Phaser, Chorus, EQ, compressor.
 - **The Simpler settings are identical in every preset**: filter off, A 0.1 ms / D 600 ms / S 100 % / R 50 ms, volume −12 dB, glide off. The sound designer's character lives in the **rack effects and macros**, which SampleSynth does not reproduce (use Move/Schwung FX slots).
-  → **D2 in practice**: "Preset defaults" = a neutral envelope with an open filter. The `Defaults` toggle stays (it matters for other libraries) but makes no audible difference on Samples From Mars.
+  → **D2 in practice**: "Preset defaults" = a neutral envelope with an open filter. (The `Defaults` toggle that once switched this off was removed for that reason.)
 - **Real sustain loops**: 38 500 zones have hand-set loop points (`SustainLoop` mode 1), 20 000 have none. Release mode 3 = "play to the end after note-off" (SFZ `loop_sustain`), 0 = keep looping through the release (`loop_continuous`).
 - 34 presets hold several Simplers (drum kits, TB-303 loop sets, 3 layered Micro combos, 2 whole-library dumps): **skipped in v0.1**.
 - File names: every zone resolves with a **case-insensitive** name match. SH5 has 109 names that exist in two folders; the preset's relative path breaks the tie. 28 364 macOS `._*` AppleDouble files (including fake `.adg`/`.wav`) are ignored.
@@ -82,7 +82,7 @@ python tools/sfm_import.py --out <out> --reindex
 - During the swap, voices of the old patch get a fast 5 ms release. The old patch stays referenced until its last voice is gone; a further swap waits for that (≤ 5 ms).
 - **LRU cache**: the worker owns every loaded patch and is the only thread that frees one. Patches stay resident up to **256 MB** (Settings: Off/128/256/384 MB), counting the playing one; the playing, outgoing and pending patches are never evicted. Recent patches reload instantly.
 - **Rescan** reloads `index.json` on the worker; the audio thread adopts it, remaps the current synth/patch by folder name, and the old index is freed 2 s later (get_param on other threads may still read it).
-- **Preset defaults** (Defaults = Preset) apply the patch's `<global>` envelope, vel→amp and bend range on a live patch change only, never on state restore. Neutral keeps the knob values.
+- **Patch defaults** apply the patch's `<global>` vel→amp and bend range on a live patch change, plus its envelope when Envelope = Patch. Never on state restore.
 - Per-patch **auto level match**: RMS measured at import time (stored in index), and a gain trim makes patches comparable.
 
 ### 4.2 Voices
@@ -93,7 +93,11 @@ python tools/sfm_import.py --out <out> --reindex
 - Pitch bend (±2 default, Settings 0–12), mod wheel → filter cutoff, aftertouch → cutoff (Settings).
 
 ### 4.3 Amp envelope
-Linear-attack, exponential decay/release ADSR per voice. Attack, Decay, Release and Glide are **time enums**: 128 log steps from 0 ms, then 1 ms to 30 s. The knob is exponential and shows readable values (`12.5 ms`, `1.20 s`); host floats only map linearly. Sustain 0–100 %.
+Linear-attack, exponential decay/release ADSR per voice. Attack (0–5 s), Decay (0–5 s), Release (0–10 s) and Glide (0–2 s) are **continuous floats in seconds** (unit `sec`, step 0.01, as in Mello); the host maps them linearly. Sustain 0–100 %.
+
+**Envelope** preset (enum, Mello style): Patch, Keys, Pluck, Pluck Bass, Stab, Staccato, Gate, Organ, Strings, Pad, Slow Pad, Swell, Reverse Swell, Soft Lead, Brass, Pizzicato, Drone, Custom. Turning it sets A/D/S/R; changing any of the four by hand shows Custom. Patch = the patch's own `<global>` ampeg values (re-applied on each patch change). State restore keeps both the preset name and the four values as saved.
+
+**Drive** (Sound page): tanh saturation per voice in front of the filter, input gain up to +24 dB with makeup that keeps a half-scale signal at its level (full drive on a held note ≈ +6 dB peak). Smoothed per block, bypassed at 0.
 
 ### 4.4 Multimode filter (per voice), `src/dsp/filter.h`
 Shared cutoff and resonance, keytrack (Settings, default 50 %), velocity → cutoff (Settings, up to −4 octaves at low velocity). Cutoff 20 Hz–20 kHz exponential, smoothed per voice in octaves (~10 ms). The filter sits before the amp envelope; stereo zones get one filter per channel.
@@ -122,7 +126,7 @@ Shared cutoff and resonance, keytrack (Settings, default 50 %), velocity → cut
 | Comb+ / Comb− | feedback comb tuned by cutoff, resonance = feedback | Forge |
 | Formant | 3 parallel band-passes morphing A-E-I-O-U along the cutoff | |
 
-Changing mode crossfades over 10 ms (old and new filter both run for that window). A transparent soft-clip sits on the output only (no Drive control, per D3). Every mode is bounded at full resonance under a fast full-range sweep with loud noise (peak < 4× input) and sits within 1 dB of Off in its passband (tests/harness.c `test_filter`).
+Changing mode crossfades over 10 ms (old and new filter both run for that window). A transparent soft-clip sits on the output; Drive (§4.3) sits before the filter. Every mode is bounded at full resonance under a fast full-range sweep with loud noise (peak < 4× input) and sits within 1 dB of Off in its passband (tests/harness.c `test_filter`).
 
 **Measured cost on the Move (A72), ns per sample per channel:** SVF family 17–37, Korg-35 70–80, ladders 84–99, Moog NL 151, Comb 45–65, Formant 41. Worst realistic case, 16 mono voices on Moog NL ≈ 0.3 ms of the 2.9 ms block; 32 stereo voices on Moog NL during a mode crossfade would not fit, so keep that combination in mind when testing.
 
@@ -131,27 +135,30 @@ Changing mode crossfades over 10 ms (old and new filter both run for that window
 - **Arp**: Off / On / Latch. Latch holds the chord until a new chord is played after all keys are released.
 - **Modes (14)**: Up, Down, UpDown, DownUp, Up&Down (ends repeated), Converge, Diverge, Con/Div, Pinky Up, Thumb Up, As Played, Random, Random Walk, Chord.
 - **Rate**: the 18-division table (1/1 to 1/32, with triplets and dotted).
-- **Octaves**: 1–4, plus an Oct mode (menu): Up, Down, Up/Down.
+- **Octaves**: 1–4, plus Arp Oct Mode (Play page): Up, Down, Up/Down.
 - **Gate**: 5–150 % (above 100 % = legato overlap).
 - **Swing**: 50–75 %.
-- **Pattern** (Keystep-style rhythm): 16 built-in step masks (Straight, Offbeat, Euclid 3/8, 5/8, 7/8, 5/16, 7/16, 9/16, Clave, Tresillo, Gallop, Push, Stutter, Skip-1, Skip-2, Random 50 %).
 - **Mutate** (MiniFreak-style, 0–100 %): per-step probability of octave jump, repeat previous, skip, swap with next, or ±fifth. Seeded RNG, so a given setting replays the same mutation until changed.
-- Menu: **Ratchet** (1–4) and **Ratchet Chance** (0–100 %), **Velocity** (As Played / Fixed 100 / Accent pattern).
+- **Ratchet** (one knob, 0–100 %): the chance a step repeats. Up to 50 % a ratcheted step plays twice; above that it plays 2, 3 or 4 times, denser as the knob rises.
+- **Arp Velocity** (Play page): As Played / Fixed 100 / Accent pattern.
 
 ## 5. UI (Shadow UI `ui_hierarchy`, served by `get_param("ui_hierarchy")` too)
 
-| Level | Knobs 1–8 | Menu-only |
-|---|---|---|
-| **root = Patch** | Synth, Patch, Fav, Add Fav, Octave, Cutoff, Release, Volume | Patch Info (zones · MB · tier), Load Status |
-| **Sound** | Attack, Decay, Sustain, Release, **Mode**, Cutoff, Reso, Volume | Keytrack, Vel→Cutoff |
-| **Arp** | Arp, Mode, Rate, Octaves, Gate, Swing, Pattern, Mutate | Oct Mode, Ratchet, Ratchet Chance, Velocity |
-| **Settings** | MIDI Ch, Voices, Glide, Bend Range, Vel→Amp, Defaults, Cache, Fav Edit | Fav Move Up, Fav Move Down, Fav Remove, Rescan Library |
+Every level has exactly 8 knobs and its menu lists the same 8 (no menu-only params).
 
-- **Synth**: enum of synth short names from `index.json`. Changing it selects that synth's first patch but **does not load** until Patch is touched, unless "Load on Synth change" is on (Settings, default **on**).
+| Level | Knobs 1–8 |
+|---|---|
+| **root = Patch** | Synth, Patch, Cutoff, Resonance, Envelope, Attack, Release, Volume |
+| **Sound** | Cutoff, Resonance, Drive, Filter Mode, Attack, Decay, Sustain, Release |
+| **Arp** | Arp, Mode, Rate, Octaves, Gate, Swing, Ratchet, Mutate |
+| **Play** | Glide, Bend Range, Vel→Amp, Vel→Cutoff, Keytrack, Voices, Arp Oct Mode, Arp Velocity |
+| **Settings** | MIDI Ch, Fav, Add Fav, Remove Fav, Fav Up, Fav Down, Rescan, Cache |
+
+- **Synth**: enum of synth short names from `index.json`. Changing it loads that synth's remembered patch (its first one the first time).
 - **Patch**: enum rebuilt per synth. The DSP serves a dynamic `chain_params` from `get_param("chain_params")` (Mello pattern). Labels are `Cat · Name`, truncated for the screen.
 - **Fav**: enum of the 32 favourite slots (`01 OB Mellow Mallet` …, empty = `--`). Turning it loads that favourite.
-- **Add Fav**: momentary trigger (`"access":"write"`). Adds the current patch to the first empty slot, or replaces the selected slot if Fav Edit = Replace.
-- **Defaults**: `Preset` (D2, default) / `Neutral`.
+- **Add Fav**: momentary trigger (`"access":"write"`). Adds the current patch to the first empty slot.
+- **Remove Fav / Fav Up / Fav Down**: triggers acting on the selected slot.
 - **MIDI Ch**: All, 1–16 (UI 1–16, internal 0–15).
 
 ## 6. Persistence
