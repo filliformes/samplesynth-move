@@ -224,7 +224,11 @@
         "min": 0,
         "max": 5,
         "step": 0.01,
-        "unit": "sec"
+        "unit": "sec",
+        "viz": {
+          "group": "amp",
+          "role": "attack"
+        }
       },
       {
         "key": "decay",
@@ -233,7 +237,11 @@
         "min": 0,
         "max": 5,
         "step": 0.01,
-        "unit": "sec"
+        "unit": "sec",
+        "viz": {
+          "group": "amp",
+          "role": "decay"
+        }
       },
       {
         "key": "sustain",
@@ -242,7 +250,11 @@
         "min": 0,
         "max": 1,
         "step": 0.01,
-        "unit": "%"
+        "unit": "%",
+        "viz": {
+          "group": "amp",
+          "role": "sustain"
+        }
       },
       {
         "key": "release",
@@ -251,7 +263,11 @@
         "min": 0,
         "max": 10,
         "step": 0.01,
-        "unit": "sec"
+        "unit": "sec",
+        "viz": {
+          "group": "amp",
+          "role": "release"
+        }
       },
       {
         "key": "flt_mode",
@@ -259,37 +275,47 @@
         "type": "enum",
         "options": [
           "Off",
-          "LP6",
-          "LP12",
-          "LP24",
+          "LP 6",
+          "LP 12",
+          "LP 24",
+          "HP 6",
+          "HP 12",
+          "BPF 12",
+          "Notch",
+          "Peak",
+          "Moog",
+          "Ladder 2P",
+          "Ladder HP",
+          "Ladder BPF",
+          "Prophet",
+          "OB-Xa",
+          "Polaris",
+          "Voyetra",
+          "ARP",
+          "Juno",
+          "100M",
           "SEM",
+          "OB",
+          "Wasp",
+          "Polivoks",
+          "TB-303",
+          "303 DF",
+          "VCS3",
           "Steiner",
           "MS-20",
           "MS-20 OTA",
-          "Moog",
-          "Moog 2P",
-          "Moog NL",
-          "Prophet",
-          "Oberheim",
-          "Jupiter",
-          "TB-303",
-          "VCS3",
-          "Vintage",
-          "Acid",
+          "MS-20 HP",
           "Sherman",
           "LPG",
-          "HP6",
-          "HP12",
-          "HP24",
-          "MS-20 HP",
-          "BP12",
-          "BP24",
-          "Notch",
-          "Peak",
-          "Comb+",
-          "Comb-",
-          "Formant"
-        ]
+          "BBD Comb+",
+          "BBD Comb-",
+          "Resonator"
+        ],
+        "viz": {
+          "group": "flt",
+          "role": "mode",
+          "span": false
+        }
       },
       {
         "key": "cutoff",
@@ -298,7 +324,11 @@
         "min": 0,
         "max": 1,
         "step": 0.005,
-        "unit": "%"
+        "unit": "%",
+        "viz": {
+          "group": "flt",
+          "role": "cutoff"
+        }
       },
       {
         "key": "reso",
@@ -307,7 +337,11 @@
         "min": 0,
         "max": 1,
         "step": 0.01,
-        "unit": "%"
+        "unit": "%",
+        "viz": {
+          "group": "flt",
+          "role": "resonance"
+        }
       },
       {
         "key": "drive",
@@ -325,7 +359,10 @@
         "min": 0,
         "max": 1,
         "step": 0.01,
-        "unit": "%"
+        "unit": "%",
+        "viz": {
+          "kind": "fader"
+        }
       },
       {
         "key": "arp",

@@ -159,7 +159,8 @@ int main(int argc, char **argv) {
     api->set_param(inst, "cutoff", "0.55");
     api->set_param(inst, "reso", "0.7");
     api->set_param(inst, "drive", "0.5");                 /* worst case: Drive on too */
-    const char *modes[] = { "Off", "LP12", "MS-20", "Moog", "Moog NL", "Jupiter", "Sherman", "Comb+", "Formant" };
+    const char *modes[] = { "Off", "LP 12", "Moog", "OB-Xa", "Juno", "Wasp", "Polivoks", "TB-303", "VCS3",
+                            "Steiner", "MS-20", "MS-20 OTA", "Sherman", "LPG", "BBD Comb+", "Resonator" };
     printf("\n16 held voices + Drive, avg / max render_block (us, budget 2902):\n");
     for (int m = 0; m < (int)(sizeof modes / sizeof modes[0]); m++) {
         api->set_param(inst, "flt_mode", modes[m]);
@@ -167,7 +168,7 @@ int main(int argc, char **argv) {
         render(20, NULL, NULL);
         max_us = 0; sum_us = 0; n_blocks = 0;
         render(345, NULL, NULL);                          /* 1 s */
-        printf("  %-8s %6.0f / %6.0f\n", modes[m], sum_us / n_blocks, max_us);
+        printf("  %-10s %6.0f / %6.0f\n", modes[m], sum_us / n_blocks, max_us);
         midi(0xB0, 123, 0);
         render(60, NULL, NULL);
     }

@@ -403,10 +403,10 @@ static uint32_t rng = 12345;
 static float noise(void) { rng = rng * 1664525u + 1013904223u; return (float)(int32_t)rng * (1.0f / 2147483648.0f); }
 
 /* RMS gain (dB) of mode m on a sine, after a settling period. */
-static float sine_gain_db(int m, float fc, float reso, float hz, float amp) {
+static float sine_gain_db(int m, float fc, float reso, float drive, float hz, float amp) {
     fstate_t st; fcoef_t c;
     flt_reset(&st, 1);
-    flt_coefs(&FMODES[m], fc, reso, 0.5f, &c);
+    flt_coefs(&FMODES[m], fc, reso, 0.5f, drive, &c);
     double si = 0, so = 0;
     for (int i = 0; i < 44100; i++) {
         float x = amp * sinf(6.2831853f * hz * i / 44100.0f);
@@ -416,8 +416,8 @@ static float sine_gain_db(int m, float fc, float reso, float hz, float amp) {
     return (float)(10.0 * log10((so + 1e-30) / (si + 1e-30)));
 }
 
-/* Worst |y| over a fast cutoff sweep with loud noise + sine, at reso r. */
-static float sweep_peak(int m, float r) {
+/* Worst |y| over a fast cutoff sweep with loud noise + sine, at reso r and drive d. */
+static float sweep_peak(int m, float r, float d) {
     fstate_t st; fcoef_t c;
     flt_reset(&st, 1);
     float peak = 0;
@@ -425,7 +425,7 @@ static float sweep_peak(int m, float r) {
         if ((i & 127) == 0) {
             float t = (float)i / 88200.0f;
             float pos = 0.5f + 0.5f * sinf(6.2831853f * 3.0f * t);   /* 3 sweeps/s, full range */
-            flt_coefs(&FMODES[m], 20.0f * powf(1000.0f, pos), r, pos, &c);
+            flt_coefs(&FMODES[m], 20.0f * powf(1000.0f, pos), r, pos, d, &c);
             flt_guard(&st);
         }
         float x = 0.7f * noise() + 0.9f * sinf(6.2831853f * 110.0f * i / 44100.0f);
@@ -436,35 +436,80 @@ static float sweep_peak(int m, float r) {
     return peak;
 }
 
+/* RMS of the tail 0.5..1 s after a short noise burst at full resonance (self-oscillation). */
+static float ring_rms(int m) {
+    fstate_t st; fcoef_t c;
+    flt_reset(&st, 1);
+    flt_coefs(&FMODES[m], 800, 1.0f, 0.5f, 0.0f, &c);
+    double so = 0;
+    for (int i = 0; i < 44100; i++) {
+        float x = i < 64 ? 0.5f * noise() : 0.0f;
+        float y = flt_tick(&FMODES[m], &st, &c, x);
+        if (i >= 22050) so += y * y;
+    }
+    return (float)sqrt(so / 22050.0);
+}
+
+/* |mean| output for a DC input of 0.2 (a low-pass should pass it, AC-coupled ones block it). */
+static float dc_out(int m) {
+    fstate_t st; fcoef_t c;
+    flt_reset(&st, 1);
+    flt_coefs(&FMODES[m], 1000, 0.0f, 0.5f, 0.0f, &c);
+    double so = 0;
+    for (int i = 0; i < 44100; i++) {
+        float y = flt_tick(&FMODES[m], &st, &c, 0.2f);
+        if (i >= 22050) so += y;
+    }
+    return (float)fabs(so / 22050.0);
+}
+
 static void test_filter(void) {
-    printf("%-10s %7s %7s %7s %8s %8s %8s\n", "mode", "pass dB", "stop dB", "pk r1", "pk r.5", "pk r0", "ns/smp");
+    printf("%-10s %6s %6s %6s %6s %6s %6s %6s %6s %6s\n",
+           "mode", "pass", "stop", "passD", "pk r1", "pk r1D", "pk r0D", "ring", "dc", "ns");
     int bad = 0;
     for (int m = 0; m < N_FMODES; m++) {
         const fmode_t *f = &FMODES[m];
+        int shaped = f->eng != FE_BBD && f->eng != FE_OFF && f->eng != FE_RES;
         /* Pass/stop band: LP fc 1 kHz (pass 100 Hz, stop 8 kHz); HP mirrored; BP at fc. */
-        float pass = 0, stop = 0;
-        switch (f->eng == FE_COMB || f->eng == FE_OFF || f->eng == FE_FORMANT ? -1 : f->out) {
-        case FO_LP:    pass = sine_gain_db(m, 1000, 0, 100, 0.25f); stop = sine_gain_db(m, 1000, 0, 8000, 0.25f); break;
-        case FO_HP:    pass = sine_gain_db(m, 1000, 0, 8000, 0.25f); stop = sine_gain_db(m, 1000, 0, 100, 0.25f); break;
-        case FO_BP:    pass = sine_gain_db(m, 1000, 0.5f, 1000, 0.25f); stop = sine_gain_db(m, 1000, 0.5f, 60, 0.25f); break;
-        case FO_NOTCH: pass = sine_gain_db(m, 1000, 0, 100, 0.25f); stop = sine_gain_db(m, 1000, 0, 1000, 0.25f); break;
-        case FO_PEAK:  pass = sine_gain_db(m, 1000, 0, 100, 0.25f); stop = pass; break;
-        default:       pass = sine_gain_db(m, 1000, 0, 220, 0.25f); stop = pass; break;
+        float pass = 0, stop = 0, passd = 0;
+        switch (shaped ? f->out : -1) {
+        case FO_LP: case FO_LP2:
+            pass = sine_gain_db(m, 1000, 0, 0, 100, 0.25f); stop = sine_gain_db(m, 1000, 0, 0, 8000, 0.25f);
+            passd = sine_gain_db(m, 1000, 0, 1, 100, 0.25f); break;
+        case FO_HP:
+            pass = sine_gain_db(m, 1000, 0, 0, 8000, 0.25f); stop = sine_gain_db(m, 1000, 0, 0, 100, 0.25f);
+            passd = sine_gain_db(m, 1000, 0, 1, 8000, 0.25f); break;
+        case FO_BP:
+            pass = sine_gain_db(m, 1000, 0.5f, 0, 1000, 0.25f); stop = sine_gain_db(m, 1000, 0.5f, 0, 60, 0.25f);
+            passd = sine_gain_db(m, 1000, 0.5f, 1, 1000, 0.25f); break;
+        case FO_NOTCH:
+            pass = sine_gain_db(m, 1000, 0, 0, 100, 0.25f); stop = sine_gain_db(m, 1000, 0, 0, 1000, 0.25f);
+            passd = sine_gain_db(m, 1000, 0, 1, 100, 0.25f); break;
+        default:
+            pass = sine_gain_db(m, 1000, 0, 0, 220, 0.25f); stop = pass;
+            passd = sine_gain_db(m, 1000, 0, 1, 220, 0.25f); break;
         }
-        float p1 = sweep_peak(m, 1.0f), p5 = sweep_peak(m, 0.5f), p0 = sweep_peak(m, 0.0f);
+        float p1 = sweep_peak(m, 1.0f, 0.0f), p1d = sweep_peak(m, 1.0f, 1.0f), p0d = sweep_peak(m, 0.0f, 1.0f);
+        float ring = ring_rms(m), dc = dc_out(m);
         /* Cost: one voice, one second. */
-        fstate_t st; fcoef_t c; flt_reset(&st, 1); flt_coefs(f, 2000, 0.6f, 0.5f, &c);
+        fstate_t st; fcoef_t c; flt_reset(&st, 1); flt_coefs(f, 2000, 0.6f, 0.5f, 0.5f, &c);
         struct timespec t0, t1; volatile float sink = 0;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         for (int i = 0; i < 44100; i++) sink += flt_tick(f, &st, &c, 0.3f * noise());
         clock_gettime(CLOCK_MONOTONIC, &t1);
         double ns = ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / 44100.0;
-        printf("%-10s %7.1f %7.1f %7.2f %8.2f %8.2f %8.1f\n", f->name, pass, stop, p1, p5, p0, ns);
+        printf("%-10s %6.1f %6.1f %6.1f %6.2f %6.2f %6.2f %6.3f %6.3f %6.0f\n",
+               f->name, pass, stop, passd, p1, p1d, p0d, ring, dc, ns);
 
-        int ok = p1 < 8.0f && p5 < 8.0f && p0 < 8.0f;            /* bounded at any setting */
-        if (f->eng != FE_COMB && f->eng != FE_OFF && f->eng != FE_FORMANT && f->out != FO_PEAK)
-            ok &= pass - stop > (f->poles == 1 ? 10.0f : 18.0f) || (f->out == FO_BP && pass - stop > 10.0f);
+        int ok = p1 < 8.0f && p1d < 8.0f && p0d < 8.0f;          /* bounded at any setting */
+        if (shaped && f->out != FO_PEAK)
+            ok &= pass - stop > (f->eng == FE_OP ? 10.0f : 18.0f) || (f->out == FO_BP && pass - stop > 10.0f);
         ok &= fabsf(pass) < 6.0f || f->out == FO_NOTCH;           /* passband roughly unity */
+        ok &= fabsf(passd) < 9.0f || f->out == FO_NOTCH;          /* Drive is made up */
+        /* The circuits that self-oscillate in hardware do here (TB-303, SEM, Sherman don't). */
+        static const char *OSC[] = { "Moog", "Voyetra", "Prophet", "OB-Xa", "Polaris", "ARP", "Juno", "100M", "OB",
+                                     "Wasp", "Polivoks", "VCS3", "Steiner", "MS-20", "MS-20 OTA", "MS-20 HP", NULL };
+        for (int o = 0; OSC[o]; o++) if (!strcmp(OSC[o], f->name)) ok &= ring > 0.05f;
         if (!ok) { printf("  ^ FAIL\n"); bad++; }
     }
     assert(!bad);
@@ -494,18 +539,30 @@ static void test_filter(void) {
     printf("mode sweep under a held note: max step %d (sine slope ~410)\n", maxjump);
     assert(maxjump < 1500);
     assert(in->fmode_cur == N_FMODES - 1);
-    /* Closed LP12 is much quieter than open. */
+    /* Closed LP 12 is much quieter than open. */
     int pl;
-    api->set_param(s, "flt_mode", "LP12");
+    api->set_param(s, "flt_mode", "LP 12");
     api->set_param(s, "cutoff", "1");
     render(s, 40, &pl, NULL);
     int open = pl;
     api->set_param(s, "cutoff", "0.05");
     render(s, 60, NULL, NULL);                           /* let the ~10 ms glide settle */
     render(s, 20, &pl, NULL);
-    printf("LP12 open peak %d, closed (35 Hz) peak %d\n", open, pl);
+    printf("LP 12 open peak %d, closed (35 Hz) peak %d\n", open, pl);
     assert(pl < open / 10);
+    /* LPG: the held note sounds through the vactrol, and after release the voice
+     * lives on until the cell goes dark, then frees itself. */
+    api->set_param(s, "flt_mode", "LPG");
+    api->set_param(s, "cutoff", "1");
+    render(s, 60, &pl, NULL);
+    int lpg_on = pl;
     midi(s, 0x80, 60, 0);
+    render(s, 30, &pl, NULL);
+    int lpg_tail = pl, alive = 0;
+    render(s, 1400, NULL, NULL);                         /* ~4 s */
+    for (int k = 0; k < MAX_VOICES; k++) alive += in->voices[k].stage != ENV_OFF;
+    printf("LPG held peak %d, 87 ms after release %d, voices left after 4 s: %d\n", lpg_on, lpg_tail, alive);
+    assert(lpg_on > 2000 && lpg_tail > 0 && !alive);
     api->destroy_instance(s);
     printf("filter OK\n");
 }

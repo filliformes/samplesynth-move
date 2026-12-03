@@ -643,7 +643,7 @@ static void note_on(inst_t *s, int note, int vel) {
     v->vn = vn;
     v->fc_init = 0;
     v->vac = 0.0f;
-    int comb = FMODES[s->fmode_cur].eng == FE_COMB || FMODES[s->fmode_old].eng == FE_COMB;
+    int comb = FMODES[s->fmode_cur].eng == FE_BBD || FMODES[s->fmode_old].eng == FE_BBD;
     for (int sl = 0; sl < 2; sl++)
         for (int c = 0; c < 2; c++) flt_reset(&v->fs[sl][c], comb);
     v->pp = p;
@@ -832,6 +832,23 @@ static int append_opts(char *buf, int len, int n, const char *const *opts, int c
     return append(buf, len, n, "%s", "]");
 }
 
+/* Schwung graphics: the four envelope knobs draw one ADSR curve (Sound page,
+ * knobs 5-8), Cutoff + Resonance draw the filter response and read Filter
+ * Mode for its shape without covering that knob (span:false). */
+static const char *viz_of(int p) {
+    switch (p) {
+    case P_ATTACK:  return "{\"group\":\"amp\",\"role\":\"attack\"}";
+    case P_DECAY:   return "{\"group\":\"amp\",\"role\":\"decay\"}";
+    case P_SUSTAIN: return "{\"group\":\"amp\",\"role\":\"sustain\"}";
+    case P_RELEASE: return "{\"group\":\"amp\",\"role\":\"release\"}";
+    case P_CUTOFF:  return "{\"group\":\"flt\",\"role\":\"cutoff\"}";
+    case P_RESO:    return "{\"group\":\"flt\",\"role\":\"resonance\"}";
+    case P_FMODE:   return "{\"group\":\"flt\",\"role\":\"mode\",\"span\":false}";
+    case P_VOLUME:  return "{\"kind\":\"fader\"}";
+    default:        return NULL;
+    }
+}
+
 static int build_chain_params(inst_t *s, char *buf, int len) {
     int n = append(buf, len, 0, "%s", "[");
     char tmp[160];
@@ -868,6 +885,8 @@ static int build_chain_params(inst_t *s, char *buf, int len) {
             break;
         }
         if (d->unit) n = append(buf, len, n, ",\"unit\":\"%s\"", d->unit);
+        const char *viz = viz_of(p);
+        if (viz) n = append(buf, len, n, ",\"viz\":%s", viz);
         n = append(buf, len, n, "%s", "}");
     }
     n = append(buf, len, n, "%s", "]");
@@ -1084,23 +1103,17 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
         s->fslot ^= 1;
         s->fxf = FXF_LEN;
         for (int k = 0; k < MAX_VOICES; k++)
-            for (int c = 0; c < 2; c++) flt_reset(&s->voices[k].fs[s->fslot][c], FMODES[fm].eng == FE_COMB);
+            for (int c = 0; c < 2; c++) flt_reset(&s->voices[k].fs[s->fslot][c], FMODES[fm].eng == FE_BBD);
     }
     const fmode_t *mc = &FMODES[s->fmode_cur], *mo = &FMODES[s->fmode_old];
     int slot = s->fslot, xfading = s->fxf > 0;
     float base_oct = LOG2_20 + s->val[P_CUTOFF] * LOG2_1000;
     float reso = s->val[P_RESO], kt = s->val[P_KEYTRACK], vcut = s->val[P_VELCUT];
-    const float vac_up = 1.0f - expf(-(float)frames / (0.006f * SR));   /* vactrol: fast on */
-    const float vac_dn = 1.0f - expf(-(float)frames / (0.150f * SR));   /* slow off */
+    int lpg_c = mc->eng == FE_LPG, lpg_o = xfading && mo->eng == FE_LPG;
 
-    /* Drive: tanh saturation in front of the filter, smoothed per block (~10 ms).
-     * Gain up to +24 dB; makeup keeps a half-scale signal at its level, so the
-     * knob adds density and grit more than loudness. */
+    /* Drive goes into each circuit's own nonlinearities (filter.h), smoothed per block. */
     s->drive_sm += 0.3f * (s->val[P_DRIVE] - s->drive_sm);
-    if (s->drive_sm < 1e-4f) s->drive_sm = 0.0f;
-    int driving = s->drive_sm > 0.0f;
-    float dk = 1.0f + 15.0f * s->drive_sm * s->drive_sm;
-    float dmk = 0.5f / flt_tanh(0.5f * dk);
+    if (fabsf(s->val[P_DRIVE] - s->drive_sm) < 1e-4f) s->drive_sm = s->val[P_DRIVE];
 
     for (int k = 0; k < MAX_VOICES; k++) {
         voice_t *v = &s->voices[k];
@@ -1114,11 +1127,9 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
         if (!v->fc_init) { v->fc_oct = oct_t; v->fc_init = 1; }
         else v->fc_oct += 0.3f * (oct_t - v->fc_oct);
         float fc = exp2f(v->fc_oct), pos = (v->fc_oct - LOG2_20) * (1.0f / LOG2_1000);
-        v->vac += (v->env - v->vac) * (v->env > v->vac ? vac_up : vac_dn);
-        float fc_lpg = 20.0f * expf(logf(fc * (1.0f / 20.0f)) * powf(clampf(v->vac, 0.0f, 1.0f), 0.8f));
         fcoef_t cc, co;
-        flt_coefs(mc, mc->eng == FE_LPG ? fc_lpg : fc, reso, pos, &cc);
-        if (xfading) flt_coefs(mo, mo->eng == FE_LPG ? fc_lpg : fc, reso, pos, &co);
+        flt_coefs(mc, fc, reso, pos, s->drive_sm, &cc);
+        if (xfading) flt_coefs(mo, fc, reso, pos, s->drive_sm, &co);
         fstate_t *fl = &v->fs[slot][0], *fr = &v->fs[slot][1];
         fstate_t *ol = &v->fs[slot ^ 1][0], *orr = &v->fs[slot ^ 1][1];
         flt_guard(fl);
@@ -1129,33 +1140,48 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
             case ENV_A: v->env += a_inc; if (v->env >= 1.0f) { v->env = 1.0f; v->stage = ENV_D; } break;
             case ENV_D: v->env += d_c * (sus - v->env); if (fabsf(v->env - sus) < 1e-4f) v->stage = ENV_S; break;
             case ENV_S: v->env += d_c * (sus - v->env); break;
-            case ENV_R: v->env -= r_c * v->env; if (v->env < 1e-4f) v->stage = ENV_OFF; break;
+            case ENV_R:                                        /* an LPG voice lives until its vactrol is dark */
+                v->env -= r_c * v->env;
+                if (v->env < 1e-4f && !((lpg_c || lpg_o) && v->vac > 2e-3f)) v->stage = ENV_OFF;
+                break;
             }
             if (v->killing) { v->kill -= k_step; if (v->kill <= 0.0f) v->stage = ENV_OFF; }
             if (v->stage == ENV_OFF) break;
 
-            float g = v->env * v->kill;
+            /* LPG: the envelope lights a vactrol (fast on, slow and level-dependent off,
+             * after Parker & D'Angelo); the cell sets tone and loudness, no VCA. */
+            float gc = v->env, go = v->env;
+            if (lpg_c || lpg_o) {
+                float e = v->env, d = e - v->vac;
+                v->vac += d > 0.0f ? d * (1.0f / (0.004f * SR)) : d * (1.0f / ((0.06f + 0.5f * (1.0f - v->vac)) * SR));
+                if ((i & 7) == 0) {
+                    if (lpg_c) flt_lpg_light(&cc, v->vac);
+                    if (lpg_o) flt_lpg_light(&co, v->vac);
+                }
+                float dark = clampf(v->vac * 200.0f, 0.0f, 1.0f);   /* the cell's residual leak ends the note */
+                if (lpg_c) gc = dark;
+                if (lpg_o) go = dark;
+            }
+            float g = v->kill;
             if (!v->looping) {                                 /* edge fade before the end */
                 int left = z->frames - 1 - v->ip;
                 if (left < EDGE_FADE) g *= (float)(left > 0 ? left : 0) * (1.0f / EDGE_FADE);
             }
             float l = read_ch(z, v->ip, v->fr, 0, v->looping) * v->g;
-            if (driving) l = flt_tanh(l * dk) * dmk;
-            float yl = flt_tick(mc, fl, &cc, l), yr;
+            float yl = flt_tick(mc, fl, &cc, l) * gc, yr;
             if (stereo) {
                 float r = read_ch(z, v->ip, v->fr, 1, v->looping) * v->g;
-                if (driving) r = flt_tanh(r * dk) * dmk;
-                yr = flt_tick(mc, fr, &cc, r);
+                yr = flt_tick(mc, fr, &cc, r) * gc;
                 if (xfading) {
                     float w = clampf((float)(FXF_LEN - s->fxf + i) * (1.0f / FXF_LEN), 0.0f, 1.0f);
-                    float a = flt_tick(mo, ol, &co, l), b = flt_tick(mo, orr, &co, r);
+                    float a = flt_tick(mo, ol, &co, l) * go, b = flt_tick(mo, orr, &co, r) * go;
                     yl = a + (yl - a) * w;
                     yr = b + (yr - b) * w;
                 }
             } else {
                 if (xfading) {
                     float w = clampf((float)(FXF_LEN - s->fxf + i) * (1.0f / FXF_LEN), 0.0f, 1.0f);
-                    float a = flt_tick(mo, ol, &co, l);
+                    float a = flt_tick(mo, ol, &co, l) * go;
                     yl = a + (yl - a) * w;
                 }
                 yr = yl;

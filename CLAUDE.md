@@ -10,7 +10,7 @@ Simplex multisample synth for Ableton Move, a Schwung **sound_generator**. You p
 ## Pipeline status
 - [x] Stage 1: Design (2026-12-02): decisions D1–D4 in the spec
 - [x] Stage 3: Scaffold (2026-12-02): full param surface, placeholder sine voice, builds for ARM64, self-test passes
-- [~] Stage 4: Code. **Importer done** (2026-12-02): `tools/sfm_import.py` + `tools/verify_library.py` + `scripts/push_library.sh`, verified on OB/SH5 Full and SK1/DX100 Lite. **Sample engine done** (2026-12-02): `library.c` (index.json), `patch.c` (sfz subset + WAV arena), worker thread + LRU cache, Hermite voices with crossfaded/sustain loops, ADSR, velocity layers, bend, voice steal; self-test passes under ASan/UBSan/TSan. **Filter done** (2026-12-02): `filter.h`, 31 analog-modelled modes gathered from Fizzik, Aphex, Res, JX, Krautdrums, Forge, Sher and Fouille, 10 ms mode crossfade, CPU measured on device. **Device test passed** (2026-12-02): Junos + Polaris, 73 patches. **Pages simplified** (2026-12-03): Patch / Sound / Arp / Play / Settings, Envelope presets, Drive. Next: arp, favourites.
+- [~] Stage 4: Code. **Importer done** (2026-12-02): `tools/sfm_import.py` + `tools/verify_library.py` + `scripts/push_library.sh`, verified on OB/SH5 Full and SK1/DX100 Lite. **Sample engine done** (2026-12-02): `library.c` (index.json), `patch.c` (sfz subset + WAV arena), worker thread + LRU cache, Hermite voices with crossfaded/sustain loops, ADSR, velocity layers, bend, voice steal; self-test passes under ASan/UBSan/TSan. **Filter done** (2026-12-02): `filter.h`, 31 analog-modelled modes gathered from Fizzik, Aphex, Res, JX, Krautdrums, Forge, Sher and Fouille, 10 ms mode crossfade, CPU measured on device. **Device test passed** (2026-12-02): Junos + Polaris, 73 patches. **Pages simplified** (2026-12-03): Patch / Sound / Arp / Play / Settings, Envelope presets, Drive. **Filter rebuilt** (2026-12-03): 36 circuit models on six engines checked against the real hardware ([docs/filter-research.md](docs/filter-research.md)), Drive inside each circuit, 2× half-band for nonlinear engines, Buchla LPG with vactrol voice; device CPU not yet measured. Next: device CPU, arp, favourites.
 - [ ] Stages 5–10: DSP review, build, device test, UI review, release, catalog
 
 ## Layout (target)
@@ -18,7 +18,7 @@ Simplex multisample synth for Ableton Move, a Schwung **sound_generator**. You p
 src/dsp/samplesynth.c     plugin_api_v2 entry, params, state, ui_hierarchy, chain_params
 src/dsp/library.c         index.json reader (skips synths whose folder is missing)
 src/dsp/patch.c           patch.sfz subset parser + 16-bit WAV arena + per-note zone lists
-src/dsp/filter.h          31-mode analog filter (header-only so the per-sample path inlines)
+src/dsp/filter.h          36-mode circuit-modelled filter + Drive (header-only so the per-sample path inlines)
                           (worker thread, LRU cache and voices live in samplesynth.c)
 src/dsp/arp.c             arpeggiator (modes, patterns, mutate, ratchet)
 src/module.json           ui_hierarchy + chain_params (static parts)

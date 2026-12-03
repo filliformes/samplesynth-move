@@ -22,7 +22,7 @@ Background, library facts and prior art: [docs/library-analysis.md](docs/library
 |---|---|---|
 | D1 | Storage tier | **Per synth**: the importer writes Full or Lite for each synth |
 | D2 | Patch defaults | **Preset's own settings** (from the `.adg`): vel→amp and bend range on every live patch change, the envelope while Envelope = Patch. The Neutral toggle was dropped (2026-12-03): on Samples From Mars it made no audible difference. |
-| D3 | Pages | Revised 2026-12-03 for simplicity: **Patch (root) + Sound + Arp + Play + Settings**, 8 knobs each, **no menu-only params**. Drive is back (pre-filter). Envelope preset knob as in Mello. Times are continuous seconds. Removed: Octave, Defaults, Fav Edit, Load on Synth, Arp Pattern, Ratchet count/chance pair. |
+| D3 | Pages | Revised 2026-12-03 for simplicity: **Patch (root) + Sound + Arp + Play + Settings**, 8 knobs each, **no menu-only params**. Drive is back (into each filter circuit's nonlinearity). Envelope preset knob as in Mello. Times are continuous seconds. Removed: Octave, Defaults, Fav Edit, Load on Synth, Arp Pattern, Ratchet count/chance pair. |
 | D4 | Engine | In-house C sampler, reusing Mello's WAV loader and async-load pattern. No sfizz/xsynth, no LGPL. |
 
 ## 2. System overview
@@ -97,38 +97,56 @@ Linear-attack, exponential decay/release ADSR per voice. Attack (0–5 s), Decay
 
 **Envelope** preset (enum, Mello style): Patch, Keys, Pluck, Pluck Bass, Stab, Staccato, Gate, Organ, Strings, Pad, Slow Pad, Swell, Reverse Swell, Soft Lead, Brass, Pizzicato, Drone, Custom. Turning it sets A/D/S/R; changing any of the four by hand shows Custom. Patch = the patch's own `<global>` ampeg values (re-applied on each patch change). State restore keeps both the preset name and the four values as saved.
 
-**Drive** (Sound page): tanh saturation per voice in front of the filter, input gain up to +24 dB with makeup that keeps a half-scale signal at its level (full drive on a held note ≈ +6 dB peak). Smoothed per block, bypassed at 0.
+**Drive** (Sound page): goes **into each filter circuit's own nonlinearity**, not into a generic clipper in front. Each mode declares where its circuit saturates (`knee`), and full Drive puts a half-scale input 3× past that knee. The output is made up by the same law, so Drive changes the circuit's behaviour (compression, harmonics, the resonance squashing) far more than its loudness: a 0.25 sine in the passband comes out about +6 dB at full Drive in every mode. OTA designs whose integrators only see the error signal (so their passband never saturates in the core) model their input stage instead: the mixer or input OTA in front of the chip (`pre`). In Off, Drive is a plain tanh. Smoothed per block.
 
 ### 4.4 Multimode filter (per voice), `src/dsp/filter.h`
-Shared cutoff and resonance, keytrack (Settings, default 50 %), velocity → cutoff (Settings, up to −4 octaves at low velocity). Cutoff 20 Hz–20 kHz exponential, smoothed per voice in octaves (~10 ms). The filter sits before the amp envelope; stereo zones get one filter per channel.
+Shared cutoff and resonance, keytrack (Play page, default 50 %), velocity → cutoff (Play page, up to −4 octaves at low velocity). Cutoff 20 Hz–20 kHz exponential, smoothed per voice in octaves (~10 ms). The filter sits before the amp envelope; stereo zones get one filter per channel.
 
-**31 modes in one Mode list**, every one an analog model taken from another Filliformes instrument (all MIT, clean-room from public VA math):
+**36 modes, rebuilt 2026-12-03 against their real circuits** (research, per-circuit facts and citations: [docs/filter-research.md](docs/filter-research.md)). All clean-room from published circuit analyses; no GPL code. Six engines carry them:
 
-| Mode | Model | From |
+- **Nonlinear state-variable**: OTA integrators solved with the secant ("fixed pivot") method, optional diode damping, saturating summer, rails.
+- **Ladder**: 4 stages, every stage saturating (transistor stages see their absolute level, OTA stages their difference), fixed-pivot solve, optional passband compensation, pole taps.
+- **IR3109**: Roland OTA cascade, nonlinear first stage, saturating resonance OTA, optional input-into-resonance compensation.
+- **Diode ladder**: coupled rungs with per-rung diode secants and a Newton-solved input pair.
+- **Sallen-Key**: solved as a 2×2 nodal system with capacitor states, nonlinear VCRs and amp limiter.
+- **Korg-35 OTA**: two OTA one-poles with a diode-limited feedback.
+
+Nonlinear engines run at **2×** through a polyphase IIR half-band (4+4 allpasses: flat to 20 kHz, ~70 dB image and alias rejection to 15 kHz).
+
+| Mode | Circuit | Model notes |
 |---|---|---|
-| Off | bypass | |
-| LP6 / HP6 | TPT one-pole | |
-| LP12 / HP12 / BP12 / Notch / Peak | Cytomic trapezoidal SVF (BP unity-peak) | Fizzik |
-| LP24 | two cascaded SVFs, resonance on stage 2 | |
-| SEM | soft-resonance SVF voicing | Fizzik |
-| Steiner | driven SVF voicing | Fizzik |
-| MS-20 / MS-20 HP | Korg-35 LP and HP, Pirkle AN-5 / AN-7 (Rev 1) | Aphex |
-| MS-20 OTA | late MS-20 OTA LP, symmetric feedback clip (Rev 2) | Aphex |
-| Moog / Moog 2P | ZDF transistor ladder, tanh feedback, passband restore | Fizzik |
-| Moog NL | Huovilainen "New Moog", every stage saturates, 2× oversampled | Res |
-| Prophet / Oberheim / TB-303 / Vintage | ladder voicings (feedback ceiling + input drive) | Fizzik |
-| HP24 / BP24 | ladder binomial taps | Fizzik / Forge |
-| Jupiter | IR3109 OTA ladder, diff-pair feedback, no passband compensation | JX |
-| VCS3 | EMS transistor-diode ladder, clipped loop | Krautdrums |
-| Acid | LXR-style Chamberlin SVF pushed to Q ~30, tanh-limited, 2× | Forge |
-| Sherman | SVF with saturating band integrator + Van der Pol self-oscillation | Sher |
-| LPG | vactrol low-pass gate: cutoff follows the voice envelope (6 ms on, 150 ms off) | Fouille |
-| Comb+ / Comb− | feedback comb tuned by cutoff, resonance = feedback | Forge |
-| Formant | 3 parallel band-passes morphing A-E-I-O-U along the cutoff | |
+| Off | bypass | Drive = tanh |
+| LP 6 / HP 6 | OTA one-pole | secant-solved tanh integrator |
+| LP 12 / HP 12 / BPF 12 / Notch / Peak | CEM/SSM-style OTA SVF | wide linear range, mixer stage in front; BPF unity peak |
+| LP 24 | two OTA SVFs, Butterworth-staggered | resonance on stage 2 |
+| Moog | Minimoog / Micromoog transistor ladder | every stage tanh, input pair saturates |
+| Ladder 2P / Ladder HP / Ladder BPF | same ladder, Xpander-style pole mixes | input VCA clips before the taps |
+| Prophet | Prophet-5 Rev 1/2, SSM2040 | OTA ladder |
+| OB-Xa | OB-Xa / Prophet Rev 3, CEM3320 24 dB | asymmetric OTA (β 0.12), saturated feedback OTA, DC blocker |
+| Polaris | Chroma Polaris, CEM3372 | passband kept as resonance rises (c = 1) |
+| Voyetra | Voyetra-8, SSM2044 | transistor ladder, reverse-audio resonance taper, hotter input |
+| ARP | ARP 4072 / 4075 | OTA ladder, 12 kHz ceiling |
+| Juno / 100M | Roland IR3109 | Juno-60 / Jupiter-8 compensated (c = 1), System-100M not |
+| SEM | Oberheim SEM | soft resonance, diode damping grows with level; does not self-oscillate |
+| OB | Oberheim OB-SX / OB-8 12 dB, CEM3320 SVF | asymmetric, rails |
+| Wasp | EDP Wasp | CMOS-inverter summer (asymmetric), input coupling HPF, 2× |
+| Polivoks | Polivoks | slew-limited op-amp integrators, rails, 2× |
+| TB-303 | Roland TB-303 diode ladder | half-size 4th cap, 150 Hz feedback HPF, 44.5 / 24.2 Hz input HPFs, does not self-oscillate, 2× |
+| 303 DF | Devil Fish 303 | more resonance (self-oscillates), 90 Hz feedback HPF, Muffler soft clip |
+| VCS3 | EMS VCS3 diode ladder | 3-diode termination, output after the feedback amp, 2× |
+| Steiner | Steiner-Parker / Synthacon | Sallen-Key with diode VCRs and clipping amp, 2× |
+| MS-20 | Korg-35 Rev 1 / MS-10 | Sallen-Key, C1 = 3 C2, diode limiter in the forward amp, 2× |
+| MS-20 OTA / MS-20 HP | MS-20 Rev 2 (LM13600) | Korg-35 OTA one-poles, 3-diode feedback limiter, 2× |
+| Sherman | Sherman Filterbank | tube-voiced preamp, two SVFs in series, summing-node clip, 2× |
+| LPG | Buchla 292 low-pass gate | vactrol driven by the envelope sets tone and loudness (no VCA); Parker & D'Angelo coefficients; Resonance = the C3 / feedback "lowpass" mode |
+| BBD Comb+ / BBD Comb− | bucket-brigade comb | Raffel polynomial distortion, 10 kHz reconstruction LPF inside the loop |
+| Resonator | PS-3300-style resonator bank | three bands morph A-E-I-O-U along the cutoff, OTA inputs, Q rises with frequency |
 
-Changing mode crossfades over 10 ms (old and new filter both run for that window). A transparent soft-clip sits on the output; Drive (§4.3) sits before the filter. Every mode is bounded at full resonance under a fast full-range sweep with loud noise (peak < 4× input) and sits within 1 dB of Off in its passband (tests/harness.c `test_filter`).
+**LPG voice**: the ADSR lights the vactrol (4 ms on, 60–560 ms level-dependent off), the cell coefficients are recomputed every 8 samples, and the voice stays alive after its envelope ends until the vactrol is dark (< 0.002).
 
-**Measured cost on the Move (A72), ns per sample per channel:** SVF family 17–37, Korg-35 70–80, ladders 84–99, Moog NL 151, Comb 45–65, Formant 41. Worst realistic case, 16 mono voices on Moog NL ≈ 0.3 ms of the 2.9 ms block; 32 stereo voices on Moog NL during a mode crossfade would not fit, so keep that combination in mind when testing.
+Changing mode crossfades over 10 ms (old and new filter both run for that window). `tests/harness.c test_filter` measures every mode: passband within 1 dB of Off at Drive 0 (TB-303/VCS3 trimmed), stopband, bounded output (peak < 8) under a fast full-range sweep with loud noise at reso 0/1 and Drive 0/1, the self-oscillation list (every circuit that oscillates in hardware rings here; TB-303, SEM and Sherman don't), DC, and cost.
+
+**Cost (x86 host, ns per sample per channel, -O2):** SVF family 20–35, LPG 5, comb/resonator 10–40, OTA ladders and IR3109 35–80, 2× SVFs and Sallen-Key 40–100, diode ladders and Sherman 100–160. To measure on the Move with `dist/device_test` (16 held voices, Drive on).
 
 ### 4.5 Arpeggiator (built in, before the voice allocator)
 - **Sync**: `host->get_beat_position()` when transport runs (phase-locked to Move), otherwise free-run at `host->get_bpm()`, fallback 120. Guard every host pointer.
@@ -167,7 +185,7 @@ Every level has exactly 8 knobs and its menu lists the same 8 (no menu-only para
 - If a saved patch is missing (library changed), fall back to the first patch of the same synth, then the first patch overall, and show `Missing: <name>` in Patch Info.
 
 ## 7. Budgets
-- **CPU**: 16 voices × (Hermite + SVF/ladder + ADSR) at 44.1 kHz / 128 frames. Comfortably under the A72 budget; Comb/Formant are the heavy modes, so measure them.
+- **CPU**: 16 voices × (Hermite + SVF/ladder + ADSR) at 44.1 kHz / 128 frames. Comfortably under the A72 budget; the 2× diode ladders and Sherman are the heavy modes, so measure them on the device.
 - **RAM**: Move has **1.85 GB** total, ~1.1 GB available with Move running (measured 2026-12-02). One patch median ~30 MB, max ~240 MB (Full). Cache default 256 MB, max 384 MB; worst case in flight is playing + outgoing + loading patch.
 - **Disk**: Full ~22 GB for all 17 synths; Lite ~7–8 GB. Per-synth sizes are in the analysis doc.
 
