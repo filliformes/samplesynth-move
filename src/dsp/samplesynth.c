@@ -1493,9 +1493,11 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
     memset(mixl, 0, sizeof(float) * frames);
     memset(mixr, 0, sizeof(float) * frames);
 
-    /* Filter: a mode change crossfades old and new over 10 ms, both running. */
+    /* Filter: a mode change crossfades old and new over 10 ms, both running.
+     * A change that arrives mid-fade waits for it to end (<= 10 ms): restarting
+     * the fade jumped from the partial mix to 100 % of one slot (a click). */
     int fm = (int)s->val[P_FMODE];
-    if (fm != s->fmode_cur && fm >= 0 && fm < N_FMODES) {
+    if (fm != s->fmode_cur && fm >= 0 && fm < N_FMODES && s->fxf <= 0) {
         s->fmode_old = s->fmode_cur;
         s->fmode_cur = fm;
         s->fslot ^= 1;
@@ -1507,7 +1509,7 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
     /* HP filter: the same crossfade on a mode change; bypassed (and reset when
      * it comes back) while it would sit at 20 Hz. */
     int hm = (int)s->val[P_HPMODE];
-    if (hm != s->hmode_cur && hm >= 0 && hm < N_HPMODES) {
+    if (hm != s->hmode_cur && hm >= 0 && hm < N_HPMODES && s->hxf <= 0) {   /* waits for a running fade too */
         s->hmode_old = s->hmode_cur;
         s->hmode_cur = hm;
         s->hslot ^= 1;
@@ -1609,6 +1611,8 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
         flt_guard(fl);
         if (stereo) flt_guard(fr);
         if (hp_on) { flt_guard(hl); if (stereo) flt_guard(hr); }
+        if (xfading) { flt_guard(ol); if (stereo) flt_guard(orr); }   /* the fading-out slots run too */
+        if (hxfading) { flt_guard(hol); if (stereo) flt_guard(hor); }
         float pg_step = ((1.0f - at_vol * (1.0f - press)) - v->pg) / (float)frames;
 
         for (int i = 0; i < frames; i++) {

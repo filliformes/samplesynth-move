@@ -97,22 +97,22 @@ static const fmode_t FMODES[] = {
     CLEAN("Peak", FO_PEAK, 0.15f),
     /* Transistor ladder (Minimoog, Micromoog, ARP 4012) and its pole-mix taps (Xpander style,
      * whose input VCA clips before the taps). */
-    LADDER("Moog",       FO_LP,  NL_BJT,  4.4f, 0,    0, 0,     0, 20000, 0.6f, 0,    1.0f, 37.0f),
-    LADDER("Ladder 2P",  FO_LP2, NL_BJT,  4.4f, 0,    0, 0,     0, 20000, 0.6f, 1.5f, 1.0f, 38.0f),
-    LADDER("Ladder HP",  FO_HP,  NL_BJT,  4.2f, 0,    0, 0,     0, 20000, 0.6f, 1.5f, 1.0f, 38.0f),
-    LADDER("Ladder BPF", FO_BP,  NL_BJT,  4.0f, 0,    0, 0,     0, 20000, 0.6f, 1.5f, 0.5f, 38.0f),
+    LADDER("Moog",       FO_LP,  NL_BJT,  4.4f, 0,    0, 0,     0, 20000, 0.6f, 0,    1.0f, 58.5f),
+    LADDER("Ladder 2P",  FO_LP2, NL_BJT,  4.4f, 0,    0, 0,     0, 20000, 0.6f, 1.5f, 1.0f, 68.0f),
+    LADDER("Ladder HP",  FO_HP,  NL_BJT,  4.2f, 0,    0, 0,     0, 20000, 0.6f, 1.5f, 1.0f, 62.3f),
+    LADDER("Ladder BPF", FO_BP,  NL_BJT,  4.0f, 0,    0, 0,     0, 20000, 0.6f, 1.5f, 0.5f, 61.6f),
     /* OTA ladders: Prophet-5 Rev 1/2 (SSM2040), OB-Xa 24 dB / Prophet Rev 3 (CEM3320),
      * Chroma Polaris (CEM3372, passband kept), Voyetra-8 (SSM2044), ARP 4072/4075. */
-    LADDER("Prophet",    FO_LP,  NL_TANH, 4.4f, 0,    0, 0,     0, 20000, 0.7f, 1.0f, 1.0f, 45.0f),
-    LADDER("OB-Xa",      FO_LP,  NL_ASYM, 4.8f, 0.5f, 0, 0.12f, FL_DC, 20000, 0.7f, 1.0f, 1.0f, 47.6f),
-    LADDER("Polaris",    FO_LP,  NL_TANH, 4.6f, 0.6f, 1, 0,     0, 20000, 0.7f, 1.0f, 1.0f, 45.0f),
-    LADDER("Voyetra",    FO_LP,  NL_BJT,  4.8f, 0.7f, 0, 0,     FL_RTAPER, 20000, 1.2f, 0, 1.0f, 37.0f),
-    LADDER("ARP",        FO_LP,  NL_TANH, 4.3f, 0,    0, 0,     0, 12000, 0.7f, 1.0f, 1.0f, 45.0f),
+    LADDER("Prophet",    FO_LP,  NL_TANH, 4.4f, 0,    0, 0,     0, 20000, 0.7f, 1.0f, 1.0f, 67.0f),
+    LADDER("OB-Xa",      FO_LP,  NL_ASYM, 4.8f, 0.5f, 0, 0.12f, FL_DC, 20000, 0.7f, 1.0f, 1.0f, 75.2f),
+    LADDER("Polaris",    FO_LP,  NL_TANH, 4.6f, 0.6f, 1, 0,     0, 20000, 0.7f, 1.0f, 1.0f, 72.0f),
+    LADDER("Voyetra",    FO_LP,  NL_BJT,  4.8f, 0.7f, 0, 0,     FL_RTAPER, 20000, 1.2f, 0, 1.0f, 55.9f),
+    LADDER("ARP",        FO_LP,  NL_TANH, 4.3f, 0,    0, 0,     0, 12000, 0.7f, 1.0f, 1.0f, 67.5f),
     /* Roland IR3109: Juno-60 / Jupiter-8 (compensated), System-100M (not). */
-    { .name = "Juno", .eng = FE_IR, .out = FO_LP, .in = 0.6f, .k1 = 4.6f, .a = 0.6f, .kd = 1.0f, .c = 1.0f,
-      .fmax = 20000, .pre = 1.0f, .cost = 12.3f, .trim = 1.0f },
-    { .name = "100M", .eng = FE_IR, .out = FO_LP, .in = 0.6f, .k1 = 4.5f, .a = 0.6f, .kd = 1.0f, .c = 0.0f,
-      .fmax = 20000, .pre = 1.0f, .cost = 12.3f, .trim = 1.0f },
+    { .name = "Juno", .eng = FE_IR, .out = FO_LP, .os = 1, .in = 0.6f, .k1 = 4.6f, .a = 0.6f, .kd = 1.0f, .c = 1.0f,
+      .fmax = 20000, .pre = 1.0f, .cost = 60.3f, .trim = 1.0f },
+    { .name = "100M", .eng = FE_IR, .out = FO_LP, .os = 1, .in = 0.6f, .k1 = 4.5f, .a = 0.6f, .kd = 1.0f, .c = 0.0f,
+      .fmax = 20000, .pre = 1.0f, .cost = 71.3f, .trim = 1.0f },
     /* Nonlinear state-variables. */
     { .name = "SEM", .eng = FE_SVF, .out = FO_LP, .nl = NL_TANH, .in = 0.6f, .k0 = 2.2f, .k1 = 0.0f, .a = 0.5f,
       .kd = 0.35f, .rail = 8.0f, .fmax = 20000, .pre = 1.0f, .cost = 15.0f, .trim = 1.0f },
@@ -137,7 +137,7 @@ static const fmode_t FMODES[] = {
       .sumR = 1.0f, .sumB = 0.8f, .fmax = 20000, .cost = 23.5f, .trim = 1.0f },
     { .name = "MS-20 OTA", .eng = FE_K35, .out = FO_LP, .os = 1, .in = 0.6f, .k1 = 2.2f, .sumR = 1.0f,
       .fmax = 20000, .pre = 1.0f, .cost = 30.8f, .trim = 1.0f },
-    { .name = "MS-20 HP", .eng = FE_K35HP, .out = FO_HP, .os = 1, .in = 0.6f, .k1 = 2.75f, .sumR = 1.0f,
+    { .name = "MS-20 HP", .eng = FE_K35HP, .out = FO_HP, .os = 1, .in = 0.6f, .k1 = 2.2f, .sumR = 0.6f,
       .fmax = 20000, .pre = 1.0f, .cost = 28.0f, .trim = 1.0f },
     /* Specials. */
     { .name = "Sherman", .eng = FE_SHER, .out = FO_LP, .nl = NL_TANH, .os = 1, .in = 0.7f, .k0 = 2.0f, .k1 = 0.04f,
@@ -166,7 +166,7 @@ typedef struct {
     float g1, g2;                    /* SK capacitor gains */
     float rt, outg;                  /* diode: taper value, output gain */
     float Ghp, Gi1, Gi2, Gdc;        /* fixed high-passes: 303 feedback, input couplings, DC blocker */
-    float lpm, lG1, lG2, lgain;      /* LPG: 0 = two real poles, 1 = SVF; pole gains; DC gain */
+    float lgain;                     /* LPG: DC gain (the cell runs as one SVF in a1..a3) */
     float lmax;                      /* LPG: vactrol light at full envelope (from the cutoff knob) */
     float delay, fb, bg;             /* BBD */
     float fa1[3], fa2[3], fa3[3], fk[3], fgain[3];   /* resonator bands */
@@ -228,15 +228,17 @@ static const float FORMANTS[5][3] = {
 };
 
 /* Buchla 292 (Parker & D'Angelo, DAFx-13): circuit coefficients from the
- * vactrol level (0..1). Combo (reso 0): two real poles. Lowpass (reso > 0):
- * C3 and feedback a, solved as an SVF. */
+ * vactrol level (0..1). Combo (reso 0): C3 = 0, two real poles. Lowpass
+ * (reso > 0): C3 and feedback a. Both regimes run as ONE SVF (real poles are
+ * just k >= 2), so the states keep their meaning and C3 ramps from 0: the old
+ * switch at reso 0.02 reinterpreted the states and jumped C3 (a click). */
 static inline void flt_lpg_set(fcoef_t *c, float level, float reso) {
     const float C1 = 1e-9f, C2 = 220e-12f, Ra = 5e6f;
     float I = flt_clampf(5e-3f * level, 1e-5f, 4e-2f);
     float R = 3.464f * powf(I, -1.4f) + 1136.2f;
-    float C3 = reso > 0.02f ? 4.7e-9f * flt_clampf(reso / 0.1f, 0.0f, 1.0f) : 0.0f;
+    float C3 = 4.7e-9f * flt_clampf(reso / 0.1f, 0.0f, 1.0f);
     float a = 1.0f;
-    if (C3 > 0.0f) {
+    if (C3 > 0.0f) {                                /* C3 (a - 1) -> 0 as C3 -> 0: continuous */
         float amax = (2.0f * C1 * Ra + (C2 + C3) * (Ra + R)) / (C3 * Ra);
         a = 1.0f + reso * (0.98f * amax - 1.0f);
     }
@@ -245,21 +247,25 @@ static inline void flt_lpg_set(fcoef_t *c, float level, float reso) {
     float al3 = R * R * C1 * (C2 + C3);
     c->lgain = 1.0f / al1;
     float disc = al2 * al2 - 4.0f * al1 * al3;
-    if (C3 == 0.0f && disc > 0.0f) {                /* combo: two real poles, each prewarped */
+    float g, k;
+    if (disc > 0.0f) {
+        /* Real poles (combo, low reso): prewarp EACH pole, then express the
+         * pair as an SVF: g = sqrt(g1 g2), k = (g1 + g2)/g. Prewarping only
+         * sqrt(p1 p2) put the dominant pole near 13 kHz instead of 4.6 kHz
+         * with the gate open (+5-6 dB at 8 kHz). At disc = 0 both branches
+         * give the same g with k = 2, so the hand-over is continuous. */
         float sq = sqrtf(disc);
-        float r1 = (al2 - sq) / (2.0f * al3), r2 = (al2 + sq) / (2.0f * al3);   /* rad/s, positive */
-        float f1 = flt_clampf(r1 / (2.0f * FLT_PI), 1.0f, 0.45f * FLT_SR);
-        float f2 = flt_clampf(r2 / (2.0f * FLT_PI), 1.0f, 0.45f * FLT_SR);
-        c->lpm = 0.0f;
-        c->lG1 = flt_G(f1, FLT_SR);
-        c->lG2 = flt_G(f2, FLT_SR);
+        float p1 = (al2 - sq) / (2.0f * al3), p2 = (al2 + sq) / (2.0f * al3);   /* rad/s */
+        float g1 = tanf(FLT_PI * flt_clampf(p1 / (2.0f * FLT_PI), 1.0f, 0.45f * FLT_SR) / FLT_SR);
+        float g2 = tanf(FLT_PI * flt_clampf(p2 / (2.0f * FLT_PI), 1.0f, 0.45f * FLT_SR) / FLT_SR);
+        g = sqrtf(g1 * g2);
+        k = (g1 + g2) / g;
     } else {
-        float w0 = sqrtf(al1 / al3);
-        float k = al2 / sqrtf(al1 * al3);           /* 1/Q */
-        float f0 = flt_clampf(w0 / (2.0f * FLT_PI), 1.0f, 0.45f * FLT_SR);
-        c->lpm = 1.0f;
-        svf_coefs(tanf(FLT_PI * f0 / FLT_SR), flt_clampf(k, 0.02f, 8.0f), &c->a1, &c->a2, &c->a3);
+        float f0 = flt_clampf(sqrtf(al1 / al3) / (2.0f * FLT_PI), 1.0f, 0.45f * FLT_SR);
+        g = tanf(FLT_PI * f0 / FLT_SR);
+        k = al2 / sqrtf(al1 * al3);                 /* 1/Q */
     }
+    svf_coefs(g, flt_clampf(k, 0.02f, 32.0f), &c->a1, &c->a2, &c->a3);
 }
 
 /* LPG: vactrol light 0..1 (the voice's envelope through the cell). */
@@ -392,11 +398,10 @@ static inline void svf_nl(float *z, float x, float g, float k, const fmode_t *m,
     *lp = l; *bp = b; *hp = hs;
 }
 
-/* 4-stage ladder, every stage saturating, mystran fixed-pivot solve.
- * z: s[0..3], t[0..4]-1, tf-1. */
-static inline float lad_core(float *z, float x, const fcoef_t *c, const fmode_t *m) {
-    float g = c->g, k = c->k, cc = m->c;
-    float *s = z, *t = z + 4;
+/* One linear solve of the ladder with fixed secant gains t[] (stored gain - 1)
+ * and feedback-OTA gain tf; states s are read, not written. */
+static inline void lad_pass(const float *s, const float *t, float tf, float x, float g, float k, float cc,
+                            const fmode_t *m, float *y) {
     float a[4], b[4];
     if (m->nl == NL_BJT) {
         for (int n = 0; n < 4; n++) {
@@ -413,16 +418,14 @@ static inline float lad_core(float *z, float x, const fcoef_t *c, const fmode_t 
     }
     float A = a[0] * a[1] * a[2] * a[3];
     float B = ((b[0] * a[1] + b[1]) * a[2] + b[2]) * a[3] + b[3];
-    float kf = k * (m->kd > 0.0f ? 1.0f + z[9] : 1.0f);
+    float kf = k * (m->kd > 0.0f ? 1.0f + tf : 1.0f);
     float y4 = (A * x * (1.0f + kf * cc) + B) / (1.0f + kf * A);
-    float u = x - kf * (y4 - cc * x);
-    float y[5];
-    y[0] = u;
-    for (int n = 0; n < 4; n++) {
-        y[n + 1] = a[n] * y[n] + b[n];
-        s[n] = 2.0f * y[n + 1] - s[n];
-    }
-    s[0] += FLT_DENORM;
+    y[0] = x - kf * (y4 - cc * x);
+    for (int n = 0; n < 4; n++) y[n + 1] = a[n] * y[n] + b[n];
+}
+
+/* Secant gains (gain - 1) of the stages and the feedback OTA at the solved signals. */
+static inline void lad_gains(const float *y, float x, float cc, const fmode_t *m, float *t, float *tf) {
     if (m->nl == NL_BJT) {
         for (int n = 0; n < 5; n++) t[n] = flt_sec(y[n]) - 1.0f;
     } else {
@@ -431,7 +434,25 @@ static inline float lad_core(float *z, float x, const fcoef_t *c, const fmode_t 
             t[n] = (m->nl == NL_ASYM ? flt_sec(e) * (1.0f + m->beta * flt_tanh(e)) : flt_sec(e)) - 1.0f;
         }
     }
-    if (m->kd > 0.0f) z[9] = flt_sec((y[4] - cc * x) / m->kd) - 1.0f;
+    if (m->kd > 0.0f) *tf = flt_sec((y[4] - cc * x) / m->kd) - 1.0f;
+}
+
+/* 4-stage ladder, every stage saturating, mystran fixed-pivot solve, TWO passes
+ * per sample: the second re-solves with the gains of the first, so the pivot
+ * no longer lags a sample. One pass let the self-oscillation pitch drift with
+ * cutoff (Prophet -359 -> -72 cents from 110 Hz to 7 kHz vs a converged -369).
+ * z: s[0..3], t[0..4]-1, tf-1. */
+static inline float lad_core(float *z, float x, const fcoef_t *c, const fmode_t *m) {
+    float g = c->g, k = c->k, cc = m->c;
+    float *s = z;
+    float t[5], tf = z[9], y[5];
+    memcpy(t, z + 4, sizeof t);
+    lad_pass(s, t, tf, x, g, k, cc, m, y);
+    lad_gains(y, x, cc, m, t, &tf);
+    lad_pass(s, t, tf, x, g, k, cc, m, y);
+    for (int n = 0; n < 4; n++) s[n] = 2.0f * y[n + 1] - s[n];
+    s[0] += FLT_DENORM;
+    lad_gains(y, x, cc, m, z + 4, &z[9]);                     /* warm start for the next sample */
     switch (m->out) {
     case FO_LP2: return y[2];
     case FO_HP:  return y[0] - 4.0f * y[1] + 6.0f * y[2] - 4.0f * y[3] + y[4];
@@ -441,25 +462,32 @@ static inline float lad_core(float *z, float x, const fcoef_t *c, const fmode_t 
 }
 
 /* Roland IR3109: OTA stage 1 nonlinear, stages 2-4 linear (divider-attenuated),
- * resonance through a saturating OTA fed c*x - y4. z: s[0..3], t1-1, tr-1. */
+ * resonance through a saturating OTA fed c*x - y4. Two fixed-pivot passes per
+ * sample, like the ladder (one pass drifted the oscillation pitch -161 -> -15
+ * cents over 6 octaves). z: s[0..3], t1-1, tr-1. */
 static inline float ir_core(float *z, float x, const fcoef_t *c, const fmode_t *m) {
     float g = c->g, G = c->G, k = c->k, cc = m->c;
     float t1 = 1.0f + z[4], tr = 1.0f + z[5];
-    float den = 1.0f / (1.0f + g * t1);
-    float a0 = g * t1 * den, b0 = z[0] * den;
     float H = 1.0f - G;
     float b1 = z[1] * H, b2 = z[2] * H, b3 = z[3] * H;
-    float Gm = a0 * G * G * G;
-    float S = ((b0 * G + b1) * G + b2) * G + b3;
-    float w = ((cc - Gm) * x - S) / (1.0f + Gm * k * tr);
-    float u = x + k * flt_tanh(m->kd * w) / m->kd;
-    float y1 = a0 * u + b0, y2 = G * y1 + b1, y3 = G * y2 + b2, y4 = G * y3 + b3;
+    float a0, b0, u, y1, y2, y3, y4;
+    for (int pass = 0; pass < 2; pass++) {
+        float den = 1.0f / (1.0f + g * t1);
+        a0 = g * t1 * den; b0 = z[0] * den;
+        float Gm = a0 * G * G * G;
+        float S = ((b0 * G + b1) * G + b2) * G + b3;
+        float w = ((cc - Gm) * x - S) / (1.0f + Gm * k * tr);
+        u = x + k * flt_tanh(m->kd * w) / m->kd;
+        y1 = a0 * u + b0; y2 = G * y1 + b1; y3 = G * y2 + b2; y4 = G * y3 + b3;
+        t1 = flt_sec(m->a * (u - y1));
+        tr = flt_sec(m->kd * (cc * x - y4));
+    }
     z[0] = 2.0f * y1 - z[0] + FLT_DENORM;
     z[1] = 2.0f * y2 - z[1];
     z[2] = 2.0f * y3 - z[2];
     z[3] = 2.0f * y4 - z[3];
-    z[4] = flt_sec(m->a * (u - y1)) - 1.0f;
-    z[5] = flt_sec(m->kd * (cc * x - y4)) - 1.0f;
+    z[4] = t1 - 1.0f;                                         /* gains at the final solve: warm start */
+    z[5] = tr - 1.0f;
     return y4;
 }
 
@@ -523,6 +551,17 @@ static inline float sk_core(float *z, float x, const fcoef_t *c, const fmode_t *
     float M21 = 1.0f + g1 * (s1 + s2), M22 = -Kk - g1 * s2;
     float r1 = z[1], r2 = z[0] + g1 * s1 * x;
     float det = M11 * M22 - M12 * M21;
+    if (det > -0.2f) {                                        /* -0.05 still let |det| ~0.05 amplify ~20x */
+        /* Stale secants (previous sample) can make the system singular above
+         * ~17 kHz at full reso + drive: fall back to the linear diode VCRs and
+         * amp (s1 = s2 = td = 1): det = g2(K-1) - 1 - 2g1 - g1g2 stays below
+         * about -0.95 for every g, Steiner (K 3.45) and MS-20 (K 1.73). */
+        s1 = s2 = 1.0f; Kk = c->k;
+        M11 = -g2; M12 = 1.0f + g2;
+        M21 = 1.0f + 2.0f * g1; M22 = -Kk - g1;
+        r2 = z[0] + g1 * x;
+        det = M11 * M22 - M12 * M21;
+    }
     float V1 = (r1 * M22 - M12 * r2) / det;
     float V2 = (M11 * r2 - M21 * r1) / det;
     z[0] = 2.0f * (V1 - Kk * V2) - z[0] + FLT_DENORM;
@@ -554,19 +593,22 @@ static inline float k35_lp(float *z, float in, const fcoef_t *c, const fmode_t *
     return y2;
 }
 
-/* Korg-35 HP (Pirkle AN-7), same diode-limited feedback. */
+/* Korg-35 HP (Pirkle AN-7): input high-pass HPF1 OUTSIDE the loop, then the
+ * resonance loop u = hp1 + K * D(HPF3(LPF2(u))) with the diode-limited
+ * feedback D. Linear core: s (1+s) / (s^2 + (2-K) s + 1), so the peak and the
+ * self-oscillation (K > 2) sit at fc (doc Rev 2); a one-pole HP at K = 0.
+ * (Feeding the loop into HPF1, as before, made it third order and rang at
+ * sqrt3 fc.) z: HPF1, LPF2, HPF3. */
 static inline float k35_hp(float *z, float in, const fcoef_t *c, const fmode_t *m) {
     float G = c->G, H = 1.0f - G, K = c->k, R = m->sumR;
-    float u_lin = (in + K * H * (H * z[1] - z[2] - H * G * z[0])) / (1.0f - K * H * H * G);
-    float yp = H * (u_lin - z[0]);
-    float ap = G * yp + z[1] * H;
-    float bp = H * (ap - z[2]);
-    float u = in + K * R * flt_tanh(bp / R);
-    float y = H * (u - z[0]);
-    float v1 = (u - z[0]) * G;  float y1 = v1 + z[0];  z[0] = y1 + v1 + FLT_DENORM;
-    float v2 = (y - z[1]) * G;  float y2 = v2 + z[1];  z[1] = y2 + v2;
+    float v0 = (in - z[0]) * G, l0 = v0 + z[0];  z[0] = l0 + v0 + FLT_DENORM;
+    float hp1 = in - l0;
+    float u_lin = (hp1 + K * H * (H * z[1] - z[2])) / (1.0f - K * H * G);   /* >= 1 - K/4 > 0 */
+    float fb = H * (G * u_lin + H * z[1] - z[2]);                         /* HPF3(LPF2(u)) */
+    float u = hp1 + K * R * flt_tanh(fb / R);
+    float v2 = (u - z[1]) * G;  float y2 = v2 + z[1];  z[1] = y2 + v2;
     float v3 = (y2 - z[2]) * G; float y3 = v3 + z[2];  z[2] = y3 + v3;
-    return y;
+    return u;
 }
 
 /* BBD comb: bucket-brigade delay with the reconstruction LPF inside the loop
@@ -581,7 +623,8 @@ static inline float bbd_core(fstate_t *s, float x, const fcoef_t *c) {
     float rp = (float)s->ci - c->delay;
     while (rp < 0) rp += FLT_COMB_LEN;
     int i1 = (int)rp;
-    float t = rp - (float)i1;
+    if (i1 >= FLT_COMB_LEN) i1 -= FLT_COMB_LEN;               /* ci - delay = -tiny rounds rp up to exactly LEN */
+    float t = rp - (float)(int)rp;
     int i0 = (i1 + FLT_COMB_LEN - 1) % FLT_COMB_LEN, i2 = (i1 + 1) % FLT_COMB_LEN, i3 = (i1 + 2) % FLT_COMB_LEN;
     float xm1 = s->comb[i0], x0 = s->comb[i1], x1 = s->comb[i2], x2 = s->comb[i3];
     float cc = (x1 - xm1) * 0.5f, v = x0 - x1, w = cc + v, a = w + v + (x2 - x0) * 0.5f, b = w + a;
@@ -644,15 +687,7 @@ static inline float flt_core(const fmode_t *m, fstate_t *s, const fcoef_t *c, fl
     case FE_LPG: {
         float xc = flt_clampf(x, -1.5f, 1.5f);                /* input op-amp rails */
         xc = xc - xc * xc * xc * (1.0f / 6.75f);
-        if (c->lpm == 0.0f) {
-            float v = (xc - z[0]) * c->lG1, l1 = v + z[0];
-            z[0] = l1 + v + FLT_DENORM;
-            float v2 = (l1 - z[1]) * c->lG2, l2 = v2 + z[1];
-            z[1] = l2 + v2;
-            y = l2;
-        } else {
-            svf_lin(&z[0], &z[1], xc, c->a1, c->a2, c->a3, &bp, &y);
-        }
+        svf_lin(&z[0], &z[1], xc, c->a1, c->a2, c->a3, &bp, &y);
         y *= c->lgain;
         break;
     }
@@ -707,12 +742,19 @@ static inline float flt_tick(const fmode_t *m, fstate_t *s, const fcoef_t *c, fl
     return y * c->M;
 }
 
+/* |x| >= 1e4, NaN or Inf, tested on the bit pattern: the module builds with
+ * -ffast-math, which lets the compiler delete float NaN checks (x86 gcc 13 does). */
+static inline int flt_bad(float x) {
+    uint32_t u; memcpy(&u, &x, 4);
+    return (u & 0x7fffffffu) >= 0x461c4000u;                 /* 0x461c4000 = 1e4f */
+}
+
 /* Blow-up guard, once per block: a NaN or runaway state resets the filter. */
 static inline void flt_guard(fstate_t *s) {
     for (int i = 0; i < FLT_NZ; i++)
-        if (!(fabsf(s->z[i]) < 1e4f)) { flt_reset(s, 1); return; }
+        if (flt_bad(s->z[i])) { flt_reset(s, 1); return; }
     for (int i = 0; i < 32; i++)
-        if (!(fabsf(s->os[i]) < 1e4f)) { flt_reset(s, 1); return; }
+        if (flt_bad(s->os[i])) { flt_reset(s, 1); return; }
 }
 
 #endif
