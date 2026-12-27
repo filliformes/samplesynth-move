@@ -115,9 +115,9 @@ static const fmode_t FMODES[] = {
       .fmax = 20000, .pre = 1.0f, .cost = 71.3f, .trim = 1.0f },
     /* Nonlinear state-variables. */
     { .name = "SEM", .eng = FE_SVF, .out = FO_LP, .nl = NL_TANH, .os = 1, .in = 0.6f, .k0 = 2.2f, .k1 = 0.0f, .a = 0.5f,
-      .kd = 0.35f, .rail = 8.0f, .fmax = 20000, .pre = 1.0f, .cost = 51.0f, .trim = 1.0f },
+      .kd = 0.35f, .rail = 8.0f, .fmax = 20000, .pre = 1.0f, .cost = 34.0f, .trim = 1.0f },
     { .name = "OB", .eng = FE_SVF, .out = FO_LP, .nl = NL_ASYM, .os = 1, .fl = FL_DC, .in = 0.6f, .k0 = 2.0f, .k1 = -0.04f,
-      .a = 0.6f, .beta = 0.12f, .rail = 0.8f, .fmax = 20000, .pre = 1.0f, .cost = 48.0f, .trim = 1.0f },
+      .a = 0.6f, .beta = 0.12f, .rail = 0.8f, .fmax = 20000, .pre = 1.0f, .cost = 42.5f, .trim = 1.0f },
     { .name = "Wasp", .eng = FE_SVF, .out = FO_LP, .nl = NL_TANH, .os = 1, .fl = FL_DC | FL_INHP, .in = 0.8f,
       .k0 = 2.0f, .k1 = -0.05f, .a = 0.8f, .kd = 0.3f, .rail = 3.0f, .sumR = 1.5f, .sumB = 0.22f,
       .fmax = 20000, .pre = 1.2f, .cost = 50.5f, .trim = 1.0f },
@@ -132,9 +132,9 @@ static const fmode_t FMODES[] = {
       .fmax = 20000, .cost = 57.6f, .trim = 1.4f },
     /* Sallen-Key. */
     { .name = "Steiner", .eng = FE_SK, .out = FO_LP, .os = 1, .in = 0.8f, .k1 = 3.45f, .a = 1.0f, .kd = 0.8f,
-      .sumR = 1.2f, .sumB = 1.2f, .fmax = 20000, .cost = 72.6f, .trim = 1.0f },
+      .sumR = 1.2f, .sumB = 1.2f, .fmax = 20000, .cost = 66.0f, .trim = 1.0f },
     { .name = "MS-20", .eng = FE_SK, .out = FO_LP, .os = 1, .fl = FL_DC, .in = 0.8f, .k1 = 1.73f, .a = 3.0f,
-      .sumR = 1.0f, .sumB = 0.8f, .fmax = 20000, .cost = 56.0f, .trim = 1.0f },
+      .sumR = 1.0f, .sumB = 0.8f, .fmax = 20000, .cost = 47.0f, .trim = 1.0f },
     { .name = "MS-20 OTA", .eng = FE_K35, .out = FO_LP, .os = 1, .in = 0.6f, .k1 = 2.2f, .sumR = 1.0f,
       .fmax = 20000, .pre = 1.0f, .cost = 40.0f, .trim = 1.0f },
     { .name = "MS-20 HP", .eng = FE_K35HP, .out = FO_HP, .os = 1, .in = 0.6f, .k1 = 2.2f, .sumR = 0.6f,
