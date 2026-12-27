@@ -264,6 +264,7 @@ typedef struct {
     int   fstage;                /* filter envelope stage (ENV_*) */
     float fenv;                  /* filter envelope 0..1 */
     float pg;                    /* pressure > volume gain, ramped per block */
+    float drv;                   /* drive of the last block (knob + pressure), -1 on a new note */
     fstate_t fs[2][2];           /* [filter slot][channel]; two slots for the mode crossfade */
     fstate_t hs[2][2];           /* HP filter, same slots (no BBD line) */
     float comb[2][2][FLT_COMB_LEN];   /* BBD lines of fs */
@@ -863,6 +864,7 @@ static void note_on_at(inst_t *s, int note, int vel, int delay, uint32_t tag) {
     v->fstage = ENV_A;
     v->fenv = 0.0f;
     v->pg = 1.0f - s->val[P_ATVOL] * (1.0f - s->chan_at);   /* refined per block from the key's pressure */
+    v->drv = -1.0f;
     v->pp = p;
     v->z = z;
     v->note = note;
@@ -1618,6 +1620,17 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
         if (hp_on) { flt_guard(hl); if (stereo) flt_guard(hr); }
         if (xfading) { flt_guard(ol); if (stereo) flt_guard(orr); }   /* the fading-out slots run too */
         if (hxfading) { flt_guard(hol); if (stereo) flt_guard(hor); }
+        /* Drive on the move: its gain and makeup ramp across the block (steps of a
+         * block each were heard as a zipper while turning the knob or pressing). */
+        float dD = 0.0f, dM = 0.0f, Dr = cc.D, Mr = cc.M;
+        int dmove = v->drv >= 0.0f && v->drv != fsx.drive;
+        if (dmove) {
+            float w0;
+            flt_drive(mc, v->drv, &Dr, &Mr, &w0);
+            dD = (cc.D - Dr) / (float)frames;
+            dM = (cc.M - Mr) / (float)frames;
+        }
+        v->drv = fsx.drive;
         float pg_step = ((1.0f - at_vol * (1.0f - press)) - v->pg) / (float)frames;
 
         for (int i = 0; i < frames; i++) {
@@ -1647,6 +1660,8 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
             if (v->fenv < 1e-6f) v->fenv = 0.0f;
             if (fenv_on && i && !(i & 15))
                 voice_coefs(&fsx, v->fc_oct + famt * v->fenv, hp_oct + famt * v->fenv, &cc, &co, &hc, &ho);
+
+            if (dmove) { Dr += dD; Mr += dM; cc.D = Dr; cc.M = Mr; }
 
             /* LPG: the envelope lights a vactrol (fast on, slow and level-dependent off,
              * after Parker & D'Angelo); the cell sets tone and loudness, no VCA. */

@@ -281,6 +281,16 @@ static inline void flt_lpg_set(fcoef_t *c, float level, float reso) {
 /* LPG: vactrol light 0..1 (the voice's envelope through the cell). */
 static inline void flt_lpg_light(fcoef_t *c, float vac) { flt_lpg_set(c, vac * c->lmax, c->reso); }
 
+/* Drive 0..1: gain into the circuit, makeup that keeps a half-scale signal level. */
+static inline void flt_drive(const fmode_t *m, float drive, float *D, float *M, float *dw) {
+    float knee = m->pre > 0.0f ? m->pre : (m->knee > 0.0f ? m->knee : 1.0f);
+    float h = 0.5f * m->in / knee;
+    float dg = 1.0f + (fmaxf(3.0f / h, 1.0f) - 1.0f) * drive * drive;
+    *D = m->in * dg;
+    *M = m->trim * flt_tanh(h) / (flt_tanh(h * dg) * m->in);
+    *dw = flt_clampf((dg - 1.0f) * 2.0f, 0.0f, 1.0f);
+}
+
 /* fc in Hz, reso 0..1, knob_pos 0..1 (resonator vowel position), drive 0..1. */
 static inline void flt_coefs(const fmode_t *m, float fc, float reso, float knob_pos, float drive, fcoef_t *c) {
     reso = flt_clampf(reso, 0.0f, 1.0f);
@@ -289,13 +299,7 @@ static inline void flt_coefs(const fmode_t *m, float fc, float reso, float knob_
     float fs = m->os ? 2.0f * FLT_SR : FLT_SR;
     float fcl = flt_clampf(fc, 16.0f, fminf(m->fmax, 0.45f * fs));
 
-    /* Drive: gain into the circuit, makeup that keeps a half-scale signal level. */
-    float knee = m->pre > 0.0f ? m->pre : (m->knee > 0.0f ? m->knee : 1.0f);
-    float h = 0.5f * m->in / knee;
-    float dg = 1.0f + (fmaxf(3.0f / h, 1.0f) - 1.0f) * drive * drive;
-    c->D = m->in * dg;
-    c->M = m->trim * flt_tanh(h) / (flt_tanh(h * dg) * m->in);
-    c->dw = flt_clampf((dg - 1.0f) * 2.0f, 0.0f, 1.0f);
+    flt_drive(m, drive, &c->D, &c->M, &c->dw);
     c->Gdc = flt_G(5.0f, fs);
 
     float rt = (m->fl & FL_RTAPER) ? 1.0f - (1.0f - reso) * (1.0f - reso) : reso;
