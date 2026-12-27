@@ -4,7 +4,8 @@
     {
       "title": "Patch",
       "lines": [
-        "Synth: library to browse",
+        "Synth: library to",
+        " browse",
         "Patch: load a patch",
         "Cutoff / Resonance",
         "Envelope: amp preset",
@@ -39,7 +40,8 @@
         "Arp: Off / On / Latch",
         "Mode: 14 orders",
         "Rate: synced divisions",
-        "Octaves / Gate / Swing",
+        "Octaves / Gate /",
+        " Swing",
         "Ratchet / Mutate",
         "Edits apply live"
       ]
@@ -47,9 +49,9 @@
     {
       "title": "Mod",
       "lines": [
-        "Pad pressure to Cutoff,",
-        " Reso, Drive, Volume,",
-        " Vibrato",
+        "Pad pressure to",
+        " Cutoff, Reso, Drive,",
+        " Volume, Vibrato",
         "Mod wheel to Cutoff,",
         " Vibrato",
         "Vib Rate: 0.5-12 Hz"
@@ -61,7 +63,8 @@
         "Glide / Bend Range",
         "Vel>Amp / Vel>Cutoff",
         "Keytrack / Voices",
-        "Arp Oct Mode / Velocity"
+        "Arp Oct Mode /",
+        " Velocity"
       ]
     },
     {
@@ -70,7 +73,8 @@
         "MIDI Ch",
         "Fav: load a favourite",
         "Add / Remove Fav",
-        "Fav Up / Down: reorder",
+        "Fav Up / Down:",
+        " reorder",
         "Rescan library",
         "Cache: patch RAM"
       ]
