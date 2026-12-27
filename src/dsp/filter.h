@@ -325,8 +325,7 @@ static inline void flt_coefs(const fmode_t *m, float fc, float reso, float knob_
             c->k = m->k1 * rt + 0.5f;                   /* K + 1/2: the feedback amp sets the output */
             c->outg = c->k;
         } else {
-            float f303 = flt_clampf(fc * 1.41421356f, 16.0f, 0.45f * fs);   /* peak sits at wc/sqrt2 */
-            c->g = tanf(FLT_PI * f303 / fs);
+            c->g = 1.41421356f * g;                         /* the peak sits at wc/sqrt2: prewarp the peak, then scale */
             float r = (1.0f - expf(-3.0f * reso)) / (1.0f - expf(-3.0f));
             c->rt = r;
             c->k = m->k1 * r;
