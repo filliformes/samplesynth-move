@@ -1511,6 +1511,9 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
     /* HP filter: the same crossfade on a mode change; bypassed (and reset when
      * it comes back) while it would sit at 20 Hz. */
     int hm = (int)s->val[P_HPMODE];
+    /* At 20 Hz the filter still turns the phase of low notes, so its bypass is a
+     * change of mode like any other: it crossfades with Off. */
+    if (hm >= 0 && hm < N_HPMODES && !hp_active(s, hm)) hm = 0;
     if (hm != s->hmode_cur && hm >= 0 && hm < N_HPMODES && s->hxf <= 0) {   /* waits for a running fade too */
         s->hmode_old = s->hmode_cur;
         s->hmode_cur = hm;
@@ -1519,7 +1522,7 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
         for (int k = 0; k < MAX_VOICES; k++)
             for (int c = 0; c < 2; c++) flt_reset(&s->voices[k].hs[s->hslot][c], 0);
     }
-    int hp_cur = hp_active(s, s->hmode_cur), hp_old = s->hxf > 0 && hp_active(s, s->hmode_old);
+    int hp_cur = s->hmode_cur > 0, hp_old = s->hxf > 0 && s->hmode_old > 0;
     int hp_on = hp_cur || hp_old;
     if (hp_on && !s->hp_was)
         for (int k = 0; k < MAX_VOICES; k++)
