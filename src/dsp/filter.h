@@ -132,9 +132,9 @@ static const fmode_t FMODES[] = {
       .fmax = 20000, .cost = 57.6f, .trim = 1.4f },
     /* Sallen-Key. */
     { .name = "Steiner", .eng = FE_SK, .out = FO_LP, .os = 1, .in = 0.8f, .k1 = 3.45f, .a = 1.0f, .kd = 0.8f,
-      .sumR = 1.2f, .sumB = 1.2f, .fmax = 20000, .cost = 26.1f, .trim = 1.0f },
+      .sumR = 1.2f, .sumB = 1.2f, .fmax = 20000, .cost = 72.6f, .trim = 1.0f },
     { .name = "MS-20", .eng = FE_SK, .out = FO_LP, .os = 1, .fl = FL_DC, .in = 0.8f, .k1 = 1.73f, .a = 3.0f,
-      .sumR = 1.0f, .sumB = 0.8f, .fmax = 20000, .cost = 23.5f, .trim = 1.0f },
+      .sumR = 1.0f, .sumB = 0.8f, .fmax = 20000, .cost = 56.0f, .trim = 1.0f },
     { .name = "MS-20 OTA", .eng = FE_K35, .out = FO_LP, .os = 1, .in = 0.6f, .k1 = 2.2f, .sumR = 1.0f,
       .fmax = 20000, .pre = 1.0f, .cost = 30.8f, .trim = 1.0f },
     { .name = "MS-20 HP", .eng = FE_K35HP, .out = FO_HP, .os = 1, .in = 0.6f, .k1 = 2.2f, .sumR = 0.6f,
@@ -164,6 +164,7 @@ typedef struct {
     float G;                         /* one-pole TPT gain g/(1+g) */
     float D, M, dw;                  /* drive: input gain, output makeup x trim, linear->saturated blend (Off) */
     float g1, g2;                    /* SK capacitor gains */
+    float iR, iB, ikd;               /* SK: 1 / limiter levels, 1 / VCR knee */
     float rt, outg;                  /* diode: taper value, output gain */
     float Ghp, Gi1, Gi2, Gdc;        /* fixed high-passes: 303 feedback, input couplings, DC blocker */
     float lgain;                     /* LPG: DC gain (the cell runs as one SVF in a1..a3) */
@@ -185,6 +186,15 @@ static inline float flt_tanh(float x) {          /* bounded Padé tanh */
 static inline float flt_sec(float v) {
     float v2 = v * v;
     return v2 > 9.0f ? 1.0f / fabsf(v) : (27.0f + v2) / (27.0f + 9.0f * v2);
+}
+
+/* tanh from the same Padé, with its slope (a square: one divide for both). */
+static inline float flt_tanh_d(float x, float *d) {
+    if (x < -3.0f) { *d = 0.0f; return -1.0f; }
+    if (x >  3.0f) { *d = 0.0f; return  1.0f; }
+    float x2 = x * x, q = 1.0f / (9.0f + 3.0f * x2), r = (9.0f - x2) * q;
+    *d = r * r;
+    return x * (27.0f + x2) * q * (1.0f / 3.0f);
 }
 
 static inline float flt_clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
@@ -331,6 +341,8 @@ static inline void flt_coefs(const fmode_t *m, float fc, float reso, float knob_
         c->g1 = g / cr;
         c->g2 = g * cr;
         c->k = m->k1 * rt;
+        c->iR = 1.0f / m->sumR; c->iB = 1.0f / m->sumB;
+        c->ikd = m->kd > 0.0f ? 1.0f / m->kd : 0.0f;
         break;
     }
     case FE_LPG:                                        /* the voice calls flt_lpg_light as the vactrol moves */
@@ -539,41 +551,34 @@ static inline float diode_core(float *z, float x, const fcoef_t *c, const fmode_
     return y;
 }
 
-/* Sallen-Key low-pass as a 2x2 nodal system with capacitor TPT states.
- * Steiner: diode-string VCRs (secants s1, s2) and a clipping amp. MS-20 Rev 1:
- * C1 = 3 C2, back-to-back diode limiter in the forward amp (asymmetric).
- * z: vc1, vc2, td-1, sig1-1, sig2-1. */
+/* Sallen-Key low-pass as a nodal system with capacitor TPT states, reduced to one
+ * unknown e = V1 - V2 and solved by Newton, two steps from the last sample.
+ * Steiner: diode-string VCRs (T) and a clipping amp (A). MS-20 Rev 1: C1 = 3 C2,
+ * linear resistors, back-to-back diode limiter in the forward amp (asymmetric).
+ *   V2 = z1 + g2 T(e),  V1 = z0 + K A(V2) + g1 T(x - V1) - g1 T(e)
+ * (Secants from the previous sample let the oscillation pitch climb with cutoff:
+ * Steiner 280 cents and MS-20 31 cents from 110 Hz to 7 kHz.)
+ * z: vc1, vc2, e. */
 static inline float sk_core(float *z, float x, const fcoef_t *c, const fmode_t *m) {
-    float g1 = c->g1, g2 = c->g2;
-    float td = 1.0f + z[2], s1 = 1.0f + z[3], s2 = 1.0f + z[4];
-    float Kk = c->k * td;
-    float M11 = -g2 * s2, M12 = 1.0f + g2 * s2;
-    float M21 = 1.0f + g1 * (s1 + s2), M22 = -Kk - g1 * s2;
-    float r1 = z[1], r2 = z[0] + g1 * s1 * x;
-    float det = M11 * M22 - M12 * M21;
-    if (det > -0.2f) {                                        /* -0.05 still let |det| ~0.05 amplify ~20x */
-        /* Stale secants (previous sample) can make the system singular above
-         * ~17 kHz at full reso + drive: fall back to the linear diode VCRs and
-         * amp (s1 = s2 = td = 1): det = g2(K-1) - 1 - 2g1 - g1g2 stays below
-         * about -0.95 for every g, Steiner (K 3.45) and MS-20 (K 1.73). */
-        s1 = s2 = 1.0f; Kk = c->k;
-        M11 = -g2; M12 = 1.0f + g2;
-        M21 = 1.0f + 2.0f * g1; M22 = -Kk - g1;
-        r2 = z[0] + g1 * x;
-        det = M11 * M22 - M12 * M21;
+    float g1 = c->g1, g2 = c->g2, K = c->k, kd = m->kd, ikd = c->ikd, e = z[2], V2, A, dA;
+    for (int it = 0; it < 2; it++) {
+        float Te = e, dTe = 1.0f, dTx = 1.0f;
+        if (kd > 0.0f) Te = kd * flt_tanh_d(e * ikd, &dTe);
+        V2 = z[1] + g2 * Te;
+        A = V2 >= 0.0f ? m->sumR * flt_tanh_d(V2 * c->iR, &dA) : m->sumB * flt_tanh_d(V2 * c->iB, &dA);
+        float Tx = x - V2 - e;
+        if (kd > 0.0f) Tx = kd * flt_tanh_d(Tx * ikd, &dTx);
+        float f = e + V2 - K * A - z[0] + g1 * (Te - Tx);
+        /* The slope can vanish above ~17 kHz (Steiner, full reso, input string clipped): floor it. */
+        float df = fmaxf(1.0f + g2 * dTe * (1.0f - K * dA) + g1 * dTe + g1 * dTx * (1.0f + g2 * dTe), 0.25f);
+        e -= f / df;
     }
-    float V1 = (r1 * M22 - M12 * r2) / det;
-    float V2 = (M11 * r2 - M21 * r1) / det;
-    z[0] = 2.0f * (V1 - Kk * V2) - z[0] + FLT_DENORM;
+    V2 = z[1] + g2 * (kd > 0.0f ? kd * flt_tanh(e * ikd) : e);
+    A = V2 >= 0.0f ? m->sumR * flt_tanh(V2 * c->iR) : m->sumB * flt_tanh(V2 * c->iB);
+    z[0] = 2.0f * (e + V2 - K * A) - z[0] + FLT_DENORM;
     z[1] = 2.0f * V2 - z[1];
-    float R = V2 >= 0.0f ? m->sumR : m->sumB;                 /* amp limiter, + and - halves */
-    float y = R * flt_tanh(V2 / R);
-    z[2] = flt_sec(V2 / R) - 1.0f;
-    if (m->kd > 0.0f) {                                       /* diode VCRs compress with voltage */
-        z[3] = flt_sec((x - V1) / m->kd) - 1.0f;
-        z[4] = flt_sec((V1 - V2) / m->kd) - 1.0f;
-    }
-    return y;
+    z[2] = e;
+    return A;
 }
 
 /* Korg-35 LP (MS-20 Rev 2, Pirkle AN-5 structure): two OTA one-poles, feedback
