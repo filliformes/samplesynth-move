@@ -136,7 +136,7 @@ static const fmode_t FMODES[] = {
     { .name = "MS-20", .eng = FE_SK, .out = FO_LP, .os = 1, .fl = FL_DC, .in = 0.8f, .k1 = 1.73f, .a = 3.0f,
       .sumR = 1.0f, .sumB = 0.8f, .fmax = 20000, .cost = 56.0f, .trim = 1.0f },
     { .name = "MS-20 OTA", .eng = FE_K35, .out = FO_LP, .os = 1, .in = 0.6f, .k1 = 2.2f, .sumR = 1.0f,
-      .fmax = 20000, .pre = 1.0f, .cost = 30.8f, .trim = 1.0f },
+      .fmax = 20000, .pre = 1.0f, .cost = 40.0f, .trim = 1.0f },
     { .name = "MS-20 HP", .eng = FE_K35HP, .out = FO_HP, .os = 1, .in = 0.6f, .k1 = 2.2f, .sumR = 0.6f,
       .fmax = 20000, .pre = 1.0f, .cost = 28.0f, .trim = 1.0f },
     /* Specials. */
@@ -584,15 +584,20 @@ static inline float sk_core(float *z, float x, const fcoef_t *c, const fmode_t *
 /* Korg-35 LP (MS-20 Rev 2, Pirkle AN-5 structure): two OTA one-poles, feedback
  * HPF of LPF1 through a 3-diode limiter, so only the resonance distorts. */
 static inline float k35_lp(float *z, float in, const fcoef_t *c, const fmode_t *m) {
-    float g1 = c->g * (1.0f + z[3]), G1 = g1 / (1.0f + g1), H1 = 1.0f - G1;   /* stage-1 OTA, secant */
-    float G = c->G, H = 1.0f - G, K = c->k, R = m->sumR;
-    float S1 = z[0] * H1;
-    float u_lin = (in + K * H * (S1 - z[2])) / (1.0f - K * H * G1);
-    float y1p = G1 * u_lin + S1;
-    float hp1 = H * (y1p - z[2]);
-    float u = in + K * R * flt_tanh(hp1 / R);
-    float v1 = (u - z[0]) * G1; float y1 = v1 + z[0];  z[0] = y1 + v1 + FLT_DENORM;
-    z[3] = flt_sec(u - y1) - 1.0f;
+    float G = c->G, H = 1.0f - G, K = c->k, R = m->sumR, u, y1;
+    /* Two passes: the gains of the stage-1 OTA (z[3]) and of the diode limiter
+     * (z[4]) come from this sample, not the last one, or the oscillation pitch
+     * climbs with cutoff (-90 -> -52 cents, 110 Hz to 7 kHz). */
+    float t1 = 1.0f + z[3], tf = 1.0f + z[4];
+    for (int pass = 0; pass < 2; pass++) {
+        float g1 = c->g * t1, G1 = g1 / (1.0f + g1), S1 = z[0] * (1.0f - G1), Kf = K * tf * H;
+        u = (in + Kf * (S1 - z[2])) / (1.0f - Kf * G1);       /* >= 1 - K/4 > 0 */
+        y1 = G1 * u + S1;
+        t1 = flt_sec(u - y1);
+        tf = flt_sec(H * (y1 - z[2]) / R);
+    }
+    z[0] = 2.0f * y1 - z[0] + FLT_DENORM;
+    z[3] = t1 - 1.0f; z[4] = tf - 1.0f;
     float v2 = (y1 - z[1]) * G; float y2 = v2 + z[1];  z[1] = y2 + v2;
     float v3 = (y1 - z[2]) * G; float y3 = v3 + z[2];  z[2] = y3 + v3;
     return y2;
