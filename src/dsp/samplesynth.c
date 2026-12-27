@@ -343,6 +343,7 @@ typedef struct {
     int      fxf;                    /* crossfade samples left */
     int      hmode_cur, hmode_old, hslot, hxf, hp_was;   /* HP filter: the same crossfade; on/bypassed */
     float    drive_sm;               /* smoothed Drive */
+    float    vol_sm;                 /* Volume at the end of the last block (ramped across the next) */
 } inst_t;
 
 static inline float clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
@@ -722,6 +723,7 @@ static void *create_instance(const char *module_dir, const char *json_defaults) 
     snprintf(s->root, sizeof s->root, "%s", (root && *root) ? root : DEFAULT_ROOT);
     s->last_req = -1;
     s->cache_sel = (int)s->val[P_CACHE];
+    s->vol_sm = s->val[P_VOLUME];
     s->fmode_cur = s->fmode_old = (int)s->val[P_FMODE];
     s->hmode_cur = s->hmode_old = (int)s->val[P_HPMODE];
     for (int k = 0; k < MAX_VOICES; k++)
@@ -1708,10 +1710,13 @@ static void render_block(void *instance, int16_t *out_lr, int frames) {
     if (s->fxf > 0) s->fxf = s->fxf > frames ? s->fxf - frames : 0;
     if (s->hxf > 0) s->hxf = s->hxf > frames ? s->hxf - frames : 0;
 
+    float vg = s->vol_sm, vst = (vol - vg) / (float)frames;
     for (int i = 0; i < frames; i++) {
-        out_lr[i * 2]     = (int16_t)(softclip(mixl[i] * vol) * 32767.0f);
-        out_lr[i * 2 + 1] = (int16_t)(softclip(mixr[i] * vol) * 32767.0f);
+        vg += vst;
+        out_lr[i * 2]     = (int16_t)(softclip(mixl[i] * vg) * 32767.0f);
+        out_lr[i * 2 + 1] = (int16_t)(softclip(mixr[i] * vg) * 32767.0f);
     }
+    s->vol_sm = vol;
 
     /* The outgoing patch is released once none of its voices remain. */
     patch_t *pv = s->prev;
