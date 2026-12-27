@@ -58,7 +58,7 @@ typedef struct {
     int      was_latch, was_on;
 
     int      synced;            /* last block used the host transport */
-    double   free_b, last_b;
+    double   free_b, last_b, last_end;                     /* start and end of the last block, beats */
     long     last_k;            /* last grid step fired */
     int      fresh;             /* first step of a run not fired yet */
 

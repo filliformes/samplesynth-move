@@ -272,6 +272,7 @@ int arp_block(arp_t *a, const arp_cfg_t *c, double host_beat, float bpm, float s
         if (!a->synced || b0 < a->last_b - 1e-6 || b0 > a->last_b + 2.0 * L + 0.5) {
             flush(a);
             a->last_k = (long)ceil(b0 / L) - 1;
+            a->last_end = b0;
         }
     } else {
         if (a->synced) { flush(a); a->run = 0; }
@@ -296,6 +297,7 @@ int arp_block(arp_t *a, const arp_cfg_t *c, double host_beat, float bpm, float s
         a->dirty = 1;
         if (!sync) { flush(a); a->free_b = b0 = 0.0; b1 = frames * bpf; a->last_k = -1; }
         else a->last_k = (long)ceil(b0 / L - 1e-9) - 1;
+        a->last_end = b0;
     }
     if (!want) a->run = 0;
     if (a->dirty && a->run) { build(a, c); a->dirty = 0; if (a->plen && c->mode != ARPM_WALK) a->pos %= a->plen; }
@@ -309,11 +311,15 @@ int arp_block(arp_t *a, const arp_cfg_t *c, double host_beat, float bpm, float s
             double t = k * L + ((k & 1) ? sw * L : 0.0);
             if (t >= b1) break;
             a->last_k = k;
-            if (t < b0 - 1e-9) continue;                  /* missed (rate change): skip */
+            /* Behind this block: skip it only if an earlier block covered it (rate
+             * change). Move's clock ticks land on block edges, so its position can
+             * jump over a step; that one is played now, at most a few ms late. */
+            if (t < b0 - 1e-9 && t < a->last_end - 1e-9) continue;
             fire(a, c, t, L);
         }
     }
     a->last_b = b0;
+    a->last_end = b1;
     if (!sync) a->free_b = b1;
 
     /* Emit what is due, sorted by time, offs before ons at a tie. */
