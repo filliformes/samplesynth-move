@@ -1,6 +1,6 @@
 # SampleSynth (samplesynth-move)
 
-Simplex multisample synth for Ableton Move, a Schwung **sound_generator**. You pick a synth, then a patch, and play it through an ADSR, a 16-mode filter and a built-in arpeggiator. It loads curated multisample libraries (Samples From Mars first) from one folder on the Move.
+Simplex multisample synth for Ableton Move, a Schwung **sound_generator**. You pick a synth, then a patch, and play it through an ADSR, 35 filter models and a built-in arpeggiator. It loads curated multisample libraries (Samples From Mars first) from one folder on the Move.
 
 - **Spec (source of truth):** [design-spec.md](design-spec.md). Library facts and prior art: [docs/library-analysis.md](docs/library-analysis.md)
 - **Module id:** `samplesynth` · **Repo:** `filliformes/samplesynth-move` (default branch `master`)
@@ -14,7 +14,9 @@ Simplex multisample synth for Ableton Move, a Schwung **sound_generator**. You p
 - [x] Stage 5: DSP review (2026-12-03): oversampler denormal guard, Sustain 0 ends the held voice, state key lookup skips values; device: 73 patches load, worst block 1.23 ms.
 - [x] Stage 6: Build + deploy (2026-12-03).
 - [~] Stage 7: on-device play test. Round 1 (2026-12-03): arp edits now apply while it plays; added the HP filter + filter envelope (Filters / Envelopes pages, Sound page removed) and the Mod page (pad pressure and mod wheel destinations).
-- [ ] Stages 8–10: UI review, release, catalog
+- [x] Audit (2026-12-27): 8 faults repaired, one commit each (`git log --grep "Audit item"`): swung arp steps lost while Move plays, zippers on Volume and Drive, HP bypass click, resonance pitch of Steiner, MS-20, MS-20 OTA, 303, OB and SEM. The VCS3 pitch repair was rejected: 16 voices would become about 10.
+- [x] Stage 9: Release v0.1.0 (2026-12-30), the first public one. A `vX.Y.Z` tag triggers the Release workflow, which also updates `release.json`.
+- [ ] Stage 10: Schwung catalog
 
 ## Layout (target)
 ```

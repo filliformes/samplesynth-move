@@ -4,12 +4,20 @@ Simplex multisample synth for [Ableton Move](https://www.ableton.com/move/), bui
 [Schwung](https://github.com/charlesvestal/schwung) framework. Part of the open-source
 lutherie banner **Filliformes**.
 
-Pick a **synth**, pick a **patch**, play. Shape it with an ADSR, a 16-mode filter and a
-built-in arpeggiator. Keep your go-to patches in 32 favourites. Every Move Set remembers its
+Pick a **synth**, pick a **patch**, play. Shape it with an ADSR, 35 analog filter
+models and a built-in arpeggiator. Keep your go-to patches in 32 favourites. Every Move Set remembers its
 synth and patch, so changing songs brings back the right sound.
 
-> **Status: in development (v0.1.0 scaffold).** The parameter pages work; the sample engine,
-> filter, arp and library importer are being built. See [design-spec.md](design-spec.md).
+> **You need your own sample libraries.** No sounds are included. Without a library on the
+> Move, SampleSynth is silent.
+
+## Install
+
+1. In the Schwung Manager's web page, install a custom module: paste
+   `https://github.com/filliformes/samplesynth-move`, or upload `samplesynth-module.tar.gz`
+   from the [latest release](https://github.com/filliformes/samplesynth-move/releases/latest).
+2. Turn the Move off and on once.
+3. Convert a library on your computer and copy it to the Move, as described below.
 
 ## How it works
 
@@ -49,6 +57,14 @@ libraries, under their own licenses.
 | Mod | Press>Cutoff, Press>Reso, Press>Drive, Press>Volume, Press>Vibrato, Mod>Cutoff, Mod>Vibrato, Vib Rate |
 | Play | Glide, Bend Range, Vel>Amp, Vel>Cutoff, Keytrack, Voices, Arp Oct Mode, Arp Velocity |
 | Settings | MIDI Ch, Fav, Add Fav, Remove Fav, Fav Up, Fav Down, Rescan, Cache |
+
+The filter models: clean LP, HP, BP, notch and peak; Moog, Prophet, OB-Xa, Polaris, Voyetra and
+ARP ladders; Juno and 100M; SEM, OB, Wasp and Polivoks; TB-303, VCS3, Steiner, MS-20 (both
+revisions) and Sherman; a low-pass gate, two bucket-brigade combs and a resonator. The sources are
+in [docs/filter-research.md](docs/filter-research.md). Drive works inside each circuit.
+
+SampleSynth limits its own processor use: with a heavy filter and many held notes, the oldest
+notes stop first.
 
 Pad pressure works out of the box (Press>Cutoff opens the filter by an octave); set Move's
 pad pressure to poly aftertouch for per-pad control.

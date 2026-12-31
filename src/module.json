@@ -3,7 +3,7 @@
   "name": "SampleSynth",
   "version": "0.1.0",
   "api_version": 2,
-  "description": "Simplex multisample synth: browse synth libraries and patches, shape them with ADSR, a 16-mode filter and a creative arpeggiator, keep favourites.",
+  "description": "Simplex multisample synth: browse synth libraries and patches, shape them with ADSR, 35 analog filter models and a creative arpeggiator, keep favourites.",
   "author": "Filliformes",
   "abbrev": "SSYN",
   "license": "MIT",
